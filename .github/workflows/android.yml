@@ -42,8 +42,24 @@ jobs:
           distribution: temurin
           java-version: 17
 
+      # GitHub's ubuntu runner ships with the Android SDK (ANDROID_HOME).
+      # We only make sure platform 34 / build-tools 34.0.0 are present and
+      # that licenses are accepted; nothing here is fatal if already set up.
       - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+        run: |
+          echo "ANDROID_HOME=${ANDROID_HOME:-unset} ANDROID_SDK_ROOT=${ANDROID_SDK_ROOT:-unset}"
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "SDK=$SDK" >> "$GITHUB_ENV"
+          ls -1 "$SDK" || true
+          ls -1 "$SDK/platforms" || true
+          ls -1 "$SDK/build-tools" || true
+          SDKMANAGER="$(ls "$SDK"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | head -1 || true)"
+          if [ -n "$SDKMANAGER" ]; then
+            yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+            "$SDKMANAGER" "platforms;android-34" "build-tools;34.0.0" "platform-tools" >/dev/null 2>&1 || true
+          fi
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
 
       - name: Install npm dependencies
         run: npm ci --no-audit --no-fund
