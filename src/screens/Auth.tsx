@@ -14,7 +14,19 @@ export default function Auth() {
   const [pin, setPin] = useState("");
   const [error, setError] = useState("");
 
-  useEffect(() => { db.users.toArray().then((u) => setUsers(u.filter((x) => x.active))); }, []);
+  useEffect(() => {
+    db.users.toArray().then((u) => setUsers(u.filter((x) => x.active)));
+  }, []);
+
+  // When the screen is locked we already know who was signed in: preselect
+  // that user so unlocking is just the PIN.
+  useEffect(() => {
+    if (locked && currentUser) setSelected(currentUser.id);
+  }, [locked, currentUser]);
+
+  useEffect(() => {
+    if (!selected && users.length === 1) setSelected(users[0].id);
+  }, [users, selected]);
 
   const submit = async () => {
     const u = users.find((x) => x.id === selected);
@@ -59,7 +71,7 @@ export default function Auth() {
           <Btn onClick={submit} className="w-full">{t("unlock")}</Btn>
           <button
             onClick={() => setLocale(locale === "ar" ? "en" : "ar")}
-            className="w-full rounded-xl bg-slate-800 py-2 text-xs font-semibold text-slate-300 hover:bg-slate-700"
+            className="w-full rounded-xl bg-slate-100 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-slate-700"
           >
             {locale === "ar" ? "English" : "العربية"}
           </button>
