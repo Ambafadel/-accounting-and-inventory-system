@@ -10,14 +10,16 @@
     "preview": "vite preview --host 0.0.0.0",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "smoke": "tsx --tsconfig tsconfig.json scripts/smoke.ts",
-    "test": "tsx --tsconfig tsconfig.json scripts/smoke.ts && tsx --tsconfig tsconfig.json scripts/render.tsx",
+    "test": "tsx --tsconfig tsconfig.json scripts/smoke.ts && tsx --tsconfig tsconfig.json scripts/render.tsx && tsx --tsconfig tsconfig.json scripts/bench.ts",
     "test:smoke": "tsx --tsconfig tsconfig.json scripts/smoke.ts",
-    "test:render": "tsx --tsconfig tsconfig.json scripts/render.tsx"
+    "test:render": "tsx --tsconfig tsconfig.json scripts/render.tsx",
+    "bench": "tsx --tsconfig tsconfig.json scripts/bench.ts"
   },
   "dependencies": {
     "dexie": "^4.0.8",
     "jspdf": "^2.5.2",
     "jspdf-autotable": "^3.8.4",
+    "lucide-react": "^1.96.0",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
     "react-router-dom": "^6.26.2",

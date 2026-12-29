@@ -3,6 +3,7 @@ import { db } from "@/db/schema";
 import { inventoryKey } from "./inventoryKey";
 import { randomId } from "@/lib/format";
 import { enqueue } from "./sync";
+import { rebuildDerived } from "./derived";
 
 function lineCost(l: VoucherLine): number {
   return (l.unitCost ?? 0) + (l.extraUnitCost ?? 0);
@@ -48,6 +49,7 @@ export async function applyReceipt(v: Voucher, lines: VoucherLine[]): Promise<vo
       await recordMovement(v, l, l.qty, qty, key);
     }
   });
+  await rebuildDerived();
 }
 
 // Packing converts raw stock into packed (envelope) stock. It draws from the
@@ -138,6 +140,7 @@ export async function applyPacking(
       await recordMovement(v, l, qty, totalQty, key);
     }
   });
+  await rebuildDerived();
 }
 
 // Disbursement reduces packed/available stock (negative movement).
@@ -192,6 +195,7 @@ export async function applyDisbursement(v: Voucher, lines: VoucherLine[]): Promi
       await recordMovement(v, l, -l.qty, newQty, key);
     }
   });
+  await rebuildDerived();
 }
 
 async function recordMovement(

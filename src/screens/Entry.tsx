@@ -8,9 +8,13 @@ import { computeFifoDraws, validatePackingLinks } from "@/domain/fifo";
 import { applyReceipt, applyPacking, applyDisbursement } from "@/domain/balances";
 import { canModifyVoucher } from "@/domain/closure";
 import { enqueue } from "@/domain/sync";
-import { rebuildDerived } from "@/domain/derived";
-import { Card, Btn, Field, Input, Select, Tabs, Badge } from "@/components/ui";
-import type { Item, Party, Voucher, VoucherLine, VoucherType, Warehouse, PackingReceiptLink } from "@/types";
+import { refreshHot, useData } from "@/store/data";
+import { Card, Btn, Field, Input, Select, Tabs, Badge, Toast, Empty } from "@/components/ui";
+import {
+  IconReceipt, IconPackagePlus, IconTruck, IconPlus, IconSave, IconFilePen, IconCheckCheck,
+  IconRefresh, IconX, IconClipboardList,
+} from "@/components/icons";
+import type { Voucher, VoucherLine, VoucherType, PackingReceiptLink } from "@/types";
 
 interface LineDraft {
   itemId: string; size: string; packageType: string; qty: number;
@@ -27,11 +31,11 @@ export default function Entry() {
   const [params] = useSearchParams();
   const [type, setType] = useState<VoucherType>((params.get("type") as VoucherType) || "receipt");
 
-  const [items, setItems] = useState<Item[]>([]);
-  const [parties, setParties] = useState<Party[]>([]);
-  const [warehouses, setWarehouses] = useState<Warehouse[]>([]);
-  const [sizes, setSizes] = useState<{ id: string; label: string }[]>([]);
-  const [packages, setPackages] = useState<{ id: string; label: string }[]>([]);
+  const items = useData((s) => s.items);
+  const parties = useData((s) => s.parties);
+  const warehouses = useData((s) => s.warehouses);
+  const sizes = useData((s) => s.sizes);
+  const packages = useData((s) => s.packages);
 
   const [date, setDate] = useState(todayISO());
   const [partyId, setPartyId] = useState("");
@@ -53,19 +57,23 @@ export default function Entry() {
   const [saving, setSaving] = useState(false);
   const [drafts, setDrafts] = useState<Voucher[]>([]);
 
+  // Reference lists come from the shared cache (loaded once at boot).
   useEffect(() => {
-    Promise.all([
-      db.items.toArray(), db.parties.toArray(), db.warehouses.toArray(),
-      db.sizes.toArray(), db.packages.toArray(),
-    ]).then(([i, p, w, s, pk]) => {
-      setItems(i); setParties(p); setWarehouses(w); setSizes(s); setPackages(pk);
-      if (w[0]) { setWarehouseId(w[0].id); setLocation(w[0].location); }
-    });
-  }, []);
+    if (!warehouseId && warehouses[0]) {
+      setWarehouseId(warehouses[0].id);
+      setLocation(warehouses[0].location);
+    }
+  }, [warehouses, warehouseId]);
 
   const loadDrafts = async () => {
+    // Drafts are ordered by createdAt and capped: the list is a quick-pick, not
+    // an archive. This keeps the query bounded no matter how old the database is.
     const all = await db.vouchers.where("type").equals(type).toArray();
-    setDrafts(all.filter((v) => v.status === "draft").sort((a, b) => b.createdAt - a.createdAt));
+    setDrafts(
+      all.filter((v) => v.status === "draft")
+        .sort((a, b) => b.createdAt - a.createdAt)
+        .slice(0, 10),
+    );
   };
 
   useEffect(() => { loadDrafts(); }, [type]);
@@ -73,12 +81,18 @@ export default function Entry() {
   useEffect(() => {
     if (type !== "packing") return;
     (async () => {
-      const vouchers = await db.vouchers.where("type").equals("receipt").toArray();
-      const posted = vouchers.filter((v) => v.status === "posted");
+      // One query for receipt vouchers, one for all their lines (was N+1).
+      const vouchers = (await db.vouchers.where("type").equals("receipt").toArray())
+        .filter((v) => v.status === "posted")
+        .sort((a, b) => b.createdAt - a.createdAt)
+        .slice(0, 12);
+      if (vouchers.length === 0) { setOpenReceipts([]); return; }
+      const byId = new Map(vouchers.map((v) => [v.id, v]));
+      const allLines = await db.voucherLines.where("voucherId").anyOf(vouchers.map((v) => v.id)).toArray();
       const out: { voucher: Voucher; line: VoucherLine }[] = [];
-      for (const v of posted) {
-        const ls = await db.voucherLines.where("voucherId").equals(v.id).toArray();
-        ls.forEach((l) => out.push({ voucher: v, line: l }));
+      for (const l of allLines) {
+        const v = byId.get(l.voucherId);
+        if (v) out.push({ voucher: v, line: l });
       }
       setOpenReceipts(out.slice(0, 20));
     })();
@@ -105,7 +119,7 @@ export default function Entry() {
   };
 
   const addLink = (voucher: Voucher, line: VoucherLine) => {
-    if (links.length >= 5) { setMsg("⚠ max 5"); return; }
+    if (links.length >= 5) { setMsg(t("entry_maxLinks") || "max 5"); return; }
     if (links.some((x) => x.receiptLineId === line.id)) return;
     setLinks((ls) => [...ls, { receiptVoucherId: voucher.id, receiptLineId: line.id, batchNo: line.batchNo ?? "", qty: line.qty }]);
   };
@@ -140,7 +154,7 @@ export default function Entry() {
         id: uid("au-"), at: Date.now(), userId: currentUser.id, action: "post",
         entity: "vouchers", entityId: v.id, detail: `post draft ${v.type} ${v.number}`,
       });
-      await rebuildDerived();
+      refreshHot();
       setMsg(t("msg_posted"));
       await loadDrafts();
     } catch {
@@ -215,7 +229,7 @@ export default function Entry() {
         action: asDraft ? "draft" : "post", entity: "vouchers", entityId: voucher.id,
         detail: `${type} ${number}`,
       });
-      await rebuildDerived();
+      refreshHot();
       setMsg(asDraft ? t("draft") : t("msg_posted"));
       setLines([blankLine()]); setLinks([]); setNotes("");
       await loadDrafts();
@@ -231,14 +245,17 @@ export default function Entry() {
 
   return (
     <div className="space-y-4">
-      <h1 className="text-lg font-bold text-slate-800 dark:text-slate-100">{t("entry_title")}</h1>
+      <h1 className="flex items-center gap-2 text-lg font-bold text-slate-800 dark:text-slate-100">
+        <IconClipboardList size={18} className="text-teal-500" />
+        {t("entry_title")}
+      </h1>
       <Tabs
         active={type}
         onChange={(id) => setType(id as VoucherType)}
         tabs={[
-          { id: "receipt", label: t("entry_receipt") },
-          { id: "packing", label: t("entry_packing") },
-          { id: "disbursement", label: t("entry_disbursement") },
+          { id: "receipt", label: t("entry_receipt"), icon: <IconReceipt size={14} /> },
+          { id: "packing", label: t("entry_packing"), icon: <IconPackagePlus size={14} /> },
+          { id: "disbursement", label: t("entry_disbursement"), icon: <IconTruck size={14} /> },
         ]}
       />
 
@@ -280,11 +297,11 @@ export default function Entry() {
       <Card>
         <div className="mb-2 flex items-center justify-between">
           <h2 className="text-sm font-bold text-slate-800 dark:text-slate-100">{t("entry_item")}</h2>
-          <Btn variant="ghost" onClick={() => setLines((ls) => [...ls, blankLine()])}>+ {t("add")}</Btn>
+          <Btn variant="ghost" size="sm" icon={<IconPlus />} onClick={() => setLines((ls) => [...ls, blankLine()])}>{t("add")}</Btn>
         </div>
         <div className="space-y-2">
           {lines.map((l, idx) => (
-            <div key={idx} className="grid grid-cols-2 gap-2 rounded-xl bg-slate-800/50 p-2 sm:grid-cols-4 bg-slate-100 dark:bg-slate-800/50">
+            <div key={idx} className="animate-enter-up grid grid-cols-2 gap-2 rounded-xl bg-slate-100 p-2 transition-colors hover:bg-slate-100/70 sm:grid-cols-4 dark:bg-slate-800/50">
               <Field label={t("entry_item")}>
                 <Select value={l.itemId} onChange={(e) => updateLine(idx, { itemId: e.target.value })}>
                   <option value="">—</option>
@@ -324,8 +341,8 @@ export default function Entry() {
           <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
             <h2 className="text-sm font-bold text-slate-800 dark:text-slate-100">{t("entry_linkReceipts")}</h2>
             <div className="flex gap-2">
-              <Btn variant="teal" onClick={autoFifo}>{t("entry_autoFifo")}</Btn>
-              <Btn variant="ghost" onClick={() => setLinks([])}>{t("entry_clearLinks")}</Btn>
+              <Btn variant="teal" size="sm" icon={<IconRefresh />} onClick={autoFifo}>{t("entry_autoFifo")}</Btn>
+              <Btn variant="ghost" size="sm" icon={<IconX />} onClick={() => setLinks([])}>{t("entry_clearLinks")}</Btn>
             </div>
           </div>
           {links.length > 0 && (
@@ -333,13 +350,14 @@ export default function Entry() {
               {links.map((l) => (
                 <Badge key={l.receiptLineId} tone="ok">
                   {l.batchNo} · {num(l.qty, locale)} kg
-                  <button className="ms-1" onClick={() => setLinks((ls) => ls.filter((x) => x.receiptLineId !== l.receiptLineId))}>✕</button>
+                  <button className="ms-1 inline-flex" aria-label="remove" onClick={() => setLinks((ls) => ls.filter((x) => x.receiptLineId !== l.receiptLineId))}><IconX size={12} /></button>
                 </Badge>
               ))}
             </div>
           )}
           <p className="mb-1 text-[11px] text-slate-500">{t("entry_receiptMatch")}</p>
-          <div className="max-h-40 space-y-1 overflow-y-auto">
+          <div className="scrollbar-thin max-h-40 space-y-1 overflow-y-auto">
+            {openReceipts.length === 0 && <Empty text={t("empty")} icon={<IconReceipt size={20} />} />}
             {openReceipts.map(({ voucher, line }) => (
               <button
                 key={line.id}
@@ -356,24 +374,26 @@ export default function Entry() {
 
       {drafts.length > 0 && (
         <Card>
-          <h2 className="mb-2 text-sm font-bold text-slate-800 dark:text-slate-100">{t("draft")} · {t("entry_docStatus")}</h2>
+          <h2 className="mb-2 flex items-center gap-1.5 text-sm font-bold text-slate-800 dark:text-slate-100">
+            <IconFilePen size={15} className="text-amber-500" />{t("draft")} · {t("entry_docStatus")}
+          </h2>
           <div className="space-y-1">
             {drafts.map((d) => (
               <div key={d.id} className="flex flex-wrap items-center gap-2 rounded-lg bg-slate-100 px-2.5 py-1.5 text-xs dark:bg-slate-800/50">
                 <span className="font-semibold text-slate-700 dark:text-slate-200">{d.number}</span>
                 <span className="text-slate-500">{d.date}</span>
                 <Badge tone="warn">{t("draft")}</Badge>
-                <Btn variant="teal" className="ms-auto" onClick={() => postDraft(d)} disabled={saving}>{t("post")}</Btn>
+                <Btn variant="teal" size="sm" className="ms-auto" icon={<IconCheckCheck />} onClick={() => postDraft(d)} disabled={saving}>{t("post")}</Btn>
               </div>
             ))}
           </div>
         </Card>
       )}
 
-      <div className="flex flex-wrap items-center gap-2">
-        <Btn onClick={() => save(false)} disabled={saving}>{t("save")} · {t("posted")}</Btn>
-        <Btn variant="ghost" onClick={() => save(true)} disabled={saving}>{t("draft")}</Btn>
-        {msg && <span className="text-xs text-teal-400">{msg}</span>}
+      <div className="sticky bottom-0 z-10 -mx-1 flex flex-wrap items-center gap-2 rounded-xl border-t border-slate-200/80 bg-white/90 px-1 py-2 backdrop-blur dark:border-slate-700/60 dark:bg-slate-950/80">
+        <Btn icon={<IconSave />} loading={saving} onClick={() => save(false)}>{t("save")} · {t("posted")}</Btn>
+        <Btn variant="ghost" icon={<IconFilePen />} disabled={saving} onClick={() => save(true)}>{t("draft")}</Btn>
+        {msg && <Toast tone={msg === t("msg_error") ? "err" : "ok"}>{msg}</Toast>}
       </div>
     </div>
   );

@@ -1,4 +1,4 @@
-import type { Batch, PackingReceiptLink, VoucherLine } from "@/types";
+import type { PackingReceiptLink, VoucherLine } from "@/types";
 import { db } from "@/db/schema";
 
 // FIFO allocation for packing: a packing voucher may draw from up to 5 receipt
@@ -23,7 +23,10 @@ export async function computeFifoDraws(params: {
   location: string;
   neededQty: number;
 }): Promise<FifoDraw[]> {
-  const { itemId, size, packageType, warehouseId, location, neededQty } = params;
+  const { itemId, size, packageType, warehouseId, neededQty } = params;
+  // `location` is deliberately not part of the match: within a warehouse a
+  // packing run may pull from several pick faces, and the oldest receipt wins.
+  void params.location;
   const lines = await db.voucherLines
     .where("itemId")
     .equals(itemId)
@@ -44,6 +47,9 @@ export async function computeFifoDraws(params: {
   const candidates = lines
     .map((l) => ({ line: l, v: voucherById.get(l.voucherId) }))
     .filter((x) => x.v && x.v.type === "receipt" && (x.v.status === "posted" || x.v.status === "draft"))
+    // Same-warehouse only: drawing raw stock across warehouses would silently
+    // create negative balances in the source store.
+    .filter((x) => !warehouseId || !x.v!.warehouseId || x.v!.warehouseId === warehouseId)
     .sort((a, b) => (a.v!.createdAt || 0) - (b.v!.createdAt || 0));
 
   const draws: FifoDraw[] = [];

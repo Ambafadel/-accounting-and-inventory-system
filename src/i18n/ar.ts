@@ -193,6 +193,9 @@ export const ar: Record<string, string> = {
   sync_error: "خطأ في المزامنة",
 
   msg_saved: "تم الحفظ",
+  showMore: "عرض المزيد",
+  entry_maxLinks: "الحد الأقصى 5 سندات استلام",
+  retry: "إعادة المحاولة",
   msg_posted: "تم الترحيل",
   msg_deleted: "تم الحذف",
   msg_error: "حدث خطأ",

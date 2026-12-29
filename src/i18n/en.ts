@@ -193,6 +193,9 @@ export const en: Record<string, string> = {
   sync_error: "Sync error",
 
   msg_saved: "Saved",
+  showMore: "Show more",
+  entry_maxLinks: "Maximum 5 receipt vouchers",
+  retry: "Retry",
   msg_posted: "Posted",
   msg_deleted: "Deleted",
   msg_error: "An error occurred",
