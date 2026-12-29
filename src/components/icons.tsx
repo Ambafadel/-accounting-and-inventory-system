@@ -10,6 +10,8 @@ import {
   Receipt, RefreshCw, Save, ScanBarcode, Search, Settings, ShieldCheck, Snowflake, Sparkles,
   Sun, Thermometer, Trash2, TrendingDown, TrendingUp, TriangleAlert, Truck, Upload, UserPlus,
   Users, Wallet, Warehouse, X,
+  Building2, Camera, CameraOff, Cpu, DownloadCloud, Fingerprint, HardDrive, Image as ImageIcon,
+  ImagePlus, MapPin, MemoryStick, Pencil, Phone, Rocket, Smartphone, Timer, Wifi, WifiOff, Zap,
 } from "lucide-react";
 
 type IconProps = Omit<LucideProps, "ref"> & { title?: string };
@@ -116,3 +118,23 @@ export const IconBadgeAlert = make(BadgeAlert);
 export const IconDollar = make(CircleDollarSign);
 export const IconRows = make(Layers);
 export const IconInfoSmall = make(Info);
+
+export const IconFingerprint = make(Fingerprint);
+export const IconSmartphone = make(Smartphone);
+export const IconMapPin = make(MapPin);
+export const IconPencil = make(Pencil);
+export const IconImagePlus = make(ImagePlus);
+export const IconImage = make(ImageIcon);
+export const IconCamera = make(Camera);
+export const IconCameraOff = make(CameraOff);
+export const IconHardDrive = make(HardDrive);
+export const IconCpu = make(Cpu);
+export const IconMemory = make(MemoryStick);
+export const IconWifi = make(Wifi);
+export const IconWifiOff = make(WifiOff);
+export const IconRocket = make(Rocket);
+export const IconCloudDownload = make(DownloadCloud);
+export const IconTimer = make(Timer);
+export const IconZap = make(Zap);
+export const IconBuilding = make(Building2);
+export const IconPhone = make(Phone);

@@ -1,15 +1,27 @@
 {
+  "id": "/",
   "name": "لؤلؤة المهرة — نظام المحاسبة والمخزون",
   "short_name": "لؤلؤة المهرة",
   "description": "نظام محاسبي ومخزني متكامل للأسماك والأحياء البحرية (Offline-First)",
   "lang": "ar",
   "dir": "rtl",
   "start_url": "/",
+  "scope": "/",
   "display": "standalone",
-  "orientation": "portrait",
+  "display_override": ["standalone", "minimal-ui"],
+  "orientation": "any",
   "background_color": "#0f172a",
   "theme_color": "#0f172a",
+  "categories": ["business", "finance", "productivity"],
   "icons": [
-    { "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable" }
+    { "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" },
+    { "src": "/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ],
+  "shortcuts": [
+    { "name": "سند استلام", "short_name": "استلام", "url": "/entry?type=receipt", "icons": [{ "src": "/icon-192.png", "sizes": "192x192" }] },
+    { "name": "سند تغليف", "short_name": "تغليف", "url": "/entry?type=packing", "icons": [{ "src": "/icon-192.png", "sizes": "192x192" }] },
+    { "name": "الخلاصة", "short_name": "الخلاصة", "url": "/summary", "icons": [{ "src": "/icon-192.png", "sizes": "192x192" }] }
   ]
 }

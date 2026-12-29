@@ -3,11 +3,14 @@ import { useI18n } from "@/i18n";
 import { kg, num, money, pct } from "@/lib/format";
 import { exportExcel, exportPdf } from "@/lib/export";
 import { Card, Kpi, Btn, Field, Select, Empty, Skeleton } from "@/components/ui";
+import VirtualTable from "@/components/VirtualTable";
 import {
   IconReports, IconExcel, IconPdf, IconReceipt, IconPackagePlus, IconTruck, IconPercent,
   IconTrendUp, IconWallet, IconAlert,
 } from "@/components/icons";
 import { useData } from "@/store/data";
+
+const VIRTUAL_MIN = 120;
 
 export default function Reports() {
   const { t, locale } = useI18n();
@@ -117,7 +120,23 @@ export default function Reports() {
             <Btn variant="ghost" size="sm" icon={<IconPdf />} onClick={() => exportPdf(`report-${year}-${month}.pdf`, t("report_detail"), Object.keys(detailRows[0] ?? { Number: "" }), detailRows.map((r) => Object.values(r)))}>PDF</Btn>
           </div>
         </div>
-        {!ready ? <Skeleton rows={4} /> : detailRows.length === 0 ? <Empty text={t("empty")} /> : (
+        {!ready ? <Skeleton rows={4} /> : detailRows.length === 0 ? <Empty text={t("empty")} /> : detailRows.length > VIRTUAL_MIN ? (
+          // A busy month can hold thousands of vouchers: window the rows so the
+          // DOM stays small (the Excel/PDF buttons above still export everything).
+          <VirtualTable
+            rows={detailRows}
+            rowKey={(r) => r.Number}
+            rowHeight={34}
+            height="56vh"
+            caption={`${t("report_rows")}: ${num(detailRows.length, locale)}`}
+            columns={[
+              { key: "n", header: t("entry_number"), width: "1.2fr", render: (r) => <span className="font-semibold text-slate-700 dark:text-slate-200">{r.Number}</span> },
+              { key: "d", header: t("entry_date"), width: "1fr", render: (r) => <span className="text-slate-400">{r.Date}</span> },
+              { key: "q", header: t("entry_qty"), width: "1fr", align: "end", render: (r) => <span className="text-slate-600 dark:text-slate-300">{kg(r.QtyKg, locale)}</span> },
+              { key: "s", header: t("entry_docStatus"), width: "0.8fr", render: (r) => <span className="text-slate-400">{r.Status}</span> },
+            ]}
+          />
+        ) : (
           <div className="scrollbar-thin overflow-x-auto">
             <table className="w-full text-xs">
               <thead>

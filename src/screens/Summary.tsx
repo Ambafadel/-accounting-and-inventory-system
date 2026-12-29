@@ -1,5 +1,7 @@
 import { useDeferredValue, useMemo, useState } from "react";
 import { useI18n } from "@/i18n";
+import ScanModal from "@/components/ScanModal";
+import VirtualTable from "@/components/VirtualTable";
 import { kg, num } from "@/lib/format";
 import { exportExcel, exportPdf } from "@/lib/export";
 import { Card, Btn, Input, Kpi, Empty, Skeleton } from "@/components/ui";
@@ -7,6 +9,8 @@ import { IconSearch, IconExcel, IconPdf, IconPackage, IconPackageOpen, IconBoxes
 import { useData } from "@/store/data";
 
 const PAGE = 50;
+// Above this many filtered rows the table switches to windowed rendering.
+const VIRTUAL_MIN = 120;
 
 export default function Summary() {
   const { t, locale } = useI18n();
@@ -16,6 +20,7 @@ export default function Summary() {
   const [q, setQ] = useState("");
   const [onlyStock, setOnlyStock] = useState(false);
   const [limit, setLimit] = useState(PAGE);
+  const [scanOpen, setScanOpen] = useState(false);
 
   // Search input stays instant; the heavy filter runs against the deferred
   // value so typing never blocks on large inventories.
@@ -67,8 +72,15 @@ export default function Summary() {
             <IconSearch size={16} className="pointer-events-none absolute inset-y-0 start-2.5 my-auto text-slate-400" />
             <Input
               value={q} onChange={(e) => { setQ(e.target.value); setLimit(PAGE); }}
-              placeholder={t("summary_barcode")} className="ps-8"
+              placeholder={t("summary_barcode")} className="ps-8 pe-10"
             />
+            <button
+              onClick={() => setScanOpen(true)}
+              title={t("summary_scan")} aria-label={t("summary_scan")}
+              className="absolute inset-y-1 end-1 flex w-8 items-center justify-center rounded-lg text-teal-600 transition-colors hover:bg-teal-500/10 dark:text-teal-300"
+            >
+              <IconScan size={17} />
+            </button>
           </div>
           <label className="flex cursor-pointer items-center gap-1.5 text-xs text-slate-600 dark:text-slate-300">
             <input type="checkbox" className="accent-teal-600" checked={onlyStock} onChange={(e) => setOnlyStock(e.target.checked)} />
@@ -87,7 +99,25 @@ export default function Summary() {
       </div>
 
       <Card>
-        {!ready ? <Skeleton rows={6} /> : rows.length === 0 ? <Empty text={t("empty")} icon={<IconSearch size={22} />} /> : (
+        {!ready ? <Skeleton rows={6} /> : rows.length === 0 ? <Empty text={t("empty")} icon={<IconSearch size={22} />} /> : rows.length > VIRTUAL_MIN ? (
+          // Windowed rendering for large inventories: the DOM holds ~30 rows
+          // regardless of dataset size (the «عرض المزيد» pager is for small sets).
+          <VirtualTable
+            rows={rows}
+            rowKey={(r) => r.key}
+            rowHeight={36}
+            height="62vh"
+            caption={`${t("report_rows")}: ${num(rows.length, locale)}`}
+            columns={[
+              { key: "item", header: t("entry_item"), width: "1.6fr", render: (r) => <span className="font-semibold text-slate-700 dark:text-slate-200">{itemMap.get(r.itemId)?.name ?? r.itemId}</span> },
+              { key: "size", header: t("entry_size"), width: "0.8fr", render: (r) => <span className="text-slate-400">{r.size}</span> },
+              { key: "pkg", header: t("entry_package"), width: "0.8fr", render: (r) => <span className="text-slate-400">{r.packageType}</span> },
+              { key: "batch", header: t("entry_batch"), width: "0.9fr", render: (r) => <span className="text-slate-400">{r.batchNo}</span> },
+              { key: "qty", header: t("entry_qty"), width: "0.8fr", align: "end", render: (r) => <span className={r.qty < 0 ? "font-semibold text-red-500" : "text-slate-700 dark:text-slate-200"}>{kg(r.qty, locale)}</span> },
+              { key: "cost", header: t("entry_unitCost"), width: "0.7fr", align: "end", render: (r) => <span className="text-slate-400">{num(r.avgCost, locale)}</span> },
+            ]}
+          />
+        ) : (
           <>
             <div className="scrollbar-thin overflow-x-auto">
               <table className="w-full text-xs">
@@ -125,6 +155,12 @@ export default function Summary() {
           </>
         )}
       </Card>
+
+      <ScanModal
+        open={scanOpen}
+        onClose={() => setScanOpen(false)}
+        onDetected={(v) => { setQ(v); setLimit(PAGE); }}
+      />
     </div>
   );
 }

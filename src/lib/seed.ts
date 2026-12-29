@@ -18,6 +18,8 @@ export async function seedIfEmpty(): Promise<void> {
     phone: "05-000000",
     operationDate: "2026-12-30",
     logoText: "لؤلؤة المهرة",
+    description: "منشأة متخصصة في استلام وتغليف وتصدير الأسماك والأحياء البحرية — المهرة، اليمن.",
+    updatedAt: Date.now(),
   };
   await db.facilities.put(facility);
 

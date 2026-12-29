@@ -3,22 +3,38 @@ import { useNavigate } from "react-router-dom";
 import { useI18n } from "@/i18n";
 import { kg, num, date, todayISO } from "@/lib/format";
 import { Card, Kpi, Btn, Badge, Empty, SeverityIcon, Skeleton } from "@/components/ui";
+import BrandMark from "@/components/BrandMark";
 import {
   IconReceipt, IconPackagePlus, IconTruck, IconClipboardList, IconPackageCheck, IconPackageOpen,
   IconInbox, IconSnowflake, IconBell, IconPlus, IconShield, IconSparkles, IconCircleAlert,
+  IconMapPin, IconPhone, IconPencil, IconRocket, IconRefresh,
 } from "@/components/icons";
 import { useData } from "@/store/data";
+import { usePwa } from "@/lib/pwa";
 
 export default function Home() {
   const { t, locale } = useI18n();
   const navigate = useNavigate();
   const ready = useData((s) => s.ready);
+  const facility = useData((s) => s.facility);
   const vouchers = useData((s) => s.vouchers);
   const inventory = useData((s) => s.inventory);
   const alerts = useData((s) => s.alerts);
   const qtyByVoucher = useData((s) => s.qtyByVoucher);
+  const canInstall = usePwa((s) => s.canInstall);
+  const installed = usePwa((s) => s.installed);
+  const iosHint = usePwa((s) => s.iosHint);
+  const installing = usePwa((s) => s.installing);
+  const promptInstall = usePwa((s) => s.promptInstall);
+  const updateReady = usePwa((s) => s.updateReady);
+  const updateDismissed = usePwa((s) => s.updateDismissed);
+  const applyUpdate = usePwa((s) => s.applyUpdate);
+  const dismissUpdate = usePwa((s) => s.dismissUpdate);
 
   const today = todayISO();
+  const facilityName = facility?.name || t("appName");
+  const facilityDesc = facility?.description?.trim();
+  const place = [facility?.governorate, facility?.district, facility?.country].filter(Boolean).join(" · ");
 
   // One pass over the (cached) vouchers — no per-render IndexedDB reads.
   const summary = useMemo(() => {
@@ -60,16 +76,62 @@ export default function Home() {
 
   return (
     <div className="space-y-4">
-      <div className="animate-enter-up flex flex-wrap items-center justify-between gap-2">
-        <div>
-          <h1 className="flex items-center gap-2 text-lg font-bold text-slate-800 dark:text-slate-100">
-            <IconSparkles size={18} className="text-teal-500" />
-            {t("home_welcome")}
-          </h1>
-          <p className="ms-0.5 text-xs text-slate-400">{date(today, locale)} · {t("version")}</p>
+      {/* ---- Facility brand hero: logo, name and description come from
+           Settings → بيانات المنشأة and update instantly via the shared cache. */}
+      <Card className="animate-enter-up relative overflow-hidden">
+        <div aria-hidden className="pointer-events-none absolute -end-10 -top-12 h-40 w-40 rounded-full bg-teal-500/10 blur-2xl" />
+        <div className="relative flex items-start gap-3">
+          <BrandMark facility={facility} size="lg" className="animate-pop shadow-md" />
+          <div className="min-w-0 flex-1">
+            <h1 className="truncate text-xl font-extrabold tracking-tight text-slate-800 dark:text-slate-50">
+              {facilityName}
+            </h1>
+            {facilityDesc && (
+              <p className="mt-0.5 line-clamp-3 text-xs leading-relaxed text-slate-500 dark:text-slate-300">
+                {facilityDesc}
+              </p>
+            )}
+            <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-slate-400">
+              {place && <span className="inline-flex items-center gap-1"><IconMapPin size={12} />{place}</span>}
+              {facility?.phone && <span className="inline-flex items-center gap-1"><IconPhone size={12} />{facility.phone}</span>}
+              <span className="inline-flex items-center gap-1"><IconSparkles size={12} className="text-teal-500" />{t("home_welcome")}</span>
+            </div>
+          </div>
+          <button
+            onClick={() => navigate("/settings")}
+            className="flex shrink-0 items-center gap-1 rounded-xl bg-slate-100 px-2 py-1.5 text-[11px] font-semibold text-slate-600 transition-all duration-150 hover:bg-slate-200 active:scale-95 dark:bg-slate-700/50 dark:text-slate-300 dark:hover:bg-slate-700"
+            title={t("settings_facility")} aria-label={t("settings_facility")}
+          >
+            <IconPencil size={13} />
+            <span className="hidden sm:inline">{t("edit")}</span>
+          </button>
         </div>
-        <Btn variant="teal" icon={<IconPlus />} onClick={() => navigate("/entry")}>{t("home_addReceipt")}</Btn>
-      </div>
+        <div className="relative mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-slate-200/70 pt-2.5 dark:border-slate-700/50">
+          <p className="text-[11px] text-slate-400">{date(today, locale)} · {t("version")}</p>
+          <Btn variant="teal" size="sm" icon={<IconPlus />} onClick={() => navigate("/entry")}>{t("home_addReceipt")}</Btn>
+        </div>
+      </Card>
+
+      {updateReady && !updateDismissed && (
+        <div className="animate-slide-in flex flex-wrap items-center gap-2 rounded-xl border border-teal-500/30 bg-teal-500/10 px-3 py-2 text-xs text-teal-700 dark:text-teal-300">
+          <IconRefresh size={15} className="animate-spin" />
+          <span className="flex-1 font-semibold">{t("update_available")}</span>
+          <Btn size="sm" icon={<IconRefresh />} onClick={applyUpdate}>{t("update_reload")}</Btn>
+          <Btn size="sm" variant="ghost" onClick={dismissUpdate}>{t("update_later")}</Btn>
+        </div>
+      )}
+
+      {(canInstall || iosHint) && !installed && (
+        <div className="animate-slide-in flex flex-wrap items-center gap-2 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs text-slate-600 dark:border-slate-700/60 dark:bg-slate-800/70 dark:text-slate-300">
+          <IconRocket size={15} className="text-teal-500" />
+          <span className="flex-1">
+            <b className="font-semibold text-slate-800 dark:text-slate-100">{t("install_app")}</b> — {canInstall ? t("install_appHint") : t("install_iosHint")}
+          </span>
+          {canInstall && (
+            <Btn size="sm" icon={<IconRocket />} loading={installing} onClick={() => void promptInstall()}>{t("install_app")}</Btn>
+          )}
+        </div>
+      )}
 
       <div className="stagger grid grid-cols-2 gap-2 sm:grid-cols-4">
         <Kpi tone="teal" icon={<IconReceipt size={18} />} label={t("home_receiptToday")} value={kg(summary.receipt, locale)} loading={!ready} />

@@ -4,6 +4,7 @@ import { I18nProvider } from "@/i18n";
 import { useSession } from "@/store/session";
 import { seedIfEmpty } from "@/lib/seed";
 import { useData } from "@/store/data";
+import { initPerf, recordNav } from "@/lib/perf";
 import TopBar from "@/components/TopBar";
 import BottomNav from "@/components/BottomNav";
 import Auth from "@/screens/Auth";
@@ -37,6 +38,10 @@ function Shell() {
       .then(() => load())
       .then(() => setReady(true));
   }, [load]);
+
+  // Route-transition timing for the perf panel (first render only records the
+  // start mark, subsequent navigations record the delta).
+  useEffect(() => { recordNav(location.pathname); }, [location.pathname]);
 
   if (!ready) {
     return (
@@ -85,6 +90,8 @@ export default function App() {
   useEffect(() => {
     document.documentElement.classList.toggle("dark", theme === "dark");
   }, [theme]);
+  // Collect Core Web Vitals + navigation timings once (real measurements).
+  useEffect(() => { initPerf(); }, []);
   return (
     <I18nProvider initial={locale}>
       <BrowserRouter>

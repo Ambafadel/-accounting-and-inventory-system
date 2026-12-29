@@ -5,7 +5,12 @@ import { parseKey, inventoryKey } from "../src/domain/inventoryKey";
 import { computeFifoDraws, validatePackingLinks } from "../src/domain/fifo";
 import { applyReceipt, applyPacking, applyDisbursement } from "../src/domain/balances";
 import { verifyPin } from "../src/domain/security";
-import { pendingCount, processOutbox } from "../src/domain/sync";
+import { pendingCount, processOutbox, syncConfig, syncCycle, applyRemoteChanges, pullRemote, outboxSummary, enqueue } from "../src/domain/sync";
+import { useData, refreshFacility, setFacility } from "../src/store/data";
+import { logoTileText, processLogoFile } from "../src/lib/logo";
+import * as bio from "../src/lib/biometric";
+import { canScan, getDetector, isNativeScanAvailable } from "../src/lib/barcode";
+import { perfReport, rateLcp, rateCls, rateInp, initPerf, resetPerf } from "../src/lib/perf";
 import { closePeriod, reopenPeriod, canModifyVoucher } from "../src/domain/closure";
 import { uid, todayISO } from "../src/lib/format";
 import type { Voucher, VoucherLine } from "../src/types";
@@ -151,6 +156,143 @@ async function main() {
   await reopenPeriod(label, "تصحيح قيد", "u-admin");
   check("reopen works", !(await db.periods.get(label))!.closed);
   check("open period allows edits", (await canModifyVoucher(dv)).ok);
+
+  // ---------------------------------------------------------------------
+  // Facility branding (name / description / logo) shared through the cache
+  // ---------------------------------------------------------------------
+  const seeded = await refreshFacility();
+  check("branding: seed has description", !!seeded?.description && seeded.description.length > 5, String(seeded?.description));
+  check("branding: store cache exposes facility", useData.getState().facility?.id === "fac-1", String(useData.getState().facility?.id));
+  setFacility({ ...seeded!, name: "منشأة الاختبار", description: "وصف تجريبي", logoDataUrl: "data:image/png;base64,iVBORw0KGgo=", updatedAt: Date.now() });
+  check("branding: setFacility propagates", useData.getState().facility?.name === "منشأة الاختبار" && useData.getState().facility?.description === "وصف تجريبي");
+  await db.facilities.put(useData.getState().facility!);
+  const reloaded = await refreshFacility();
+  check("branding: logo data URL persisted", reloaded?.logoDataUrl?.startsWith("data:image/png") === true);
+  // restore for later checks / other scripts
+  await db.facilities.put(seeded!);
+  await refreshFacility();
+  check("logo: monogram skips Arabic article", logoTileText("لؤلؤة المهرة") === "لم", logoTileText("لؤلؤة المهرة"));
+  check("logo: single word -> 2 chars, article stripped", logoTileText("المهرة") === "مه", logoTileText("المهرة"));
+  check("logo: word <= 2 chars kept as-is", logoTileText("ل ل") === "لل" && logoTileText("") === "", logoTileText("ل ل"));
+  const logoNoDom = await processLogoFile({ type: "image/png", size: 10 } as unknown as File);
+  check("logo: degrades safely without DOM", logoNoDom.ok === false && logoNoDom.error === "unsupported", JSON.stringify(logoNoDom));
+
+  // ---------------------------------------------------------------------
+  // Real sync mode: config validation, push with ack, pull with LWW merge
+  // ---------------------------------------------------------------------
+  const cfgBase = { id: "singleton" as const, locale: "ar" as const, theme: "dark" as const, facilityId: "fac-1", deviceId: "dev", autoBackup: true };
+  check("syncConfig: empty -> local mode", syncConfig(cfgBase) === null);
+  check("syncConfig: http rejected", syncConfig({ ...cfgBase, serverUrl: "http://example.com", syncToken: "t" }) === null);
+  check("syncConfig: https accepted", syncConfig({ ...cfgBase, serverUrl: "https://sync.example.test/", syncToken: "t" })?.base === "https://sync.example.test");
+  check("syncConfig: localhost http allowed for dev", syncConfig({ ...cfgBase, serverUrl: "http://localhost:5173", syncToken: "t" }) !== null);
+
+  // Local mode still confirms the queue (offline-first behaviour).
+  await enqueue("vouchers", "v-local", "upsert", { id: "v-local" });
+  const localRun = await syncCycle();
+  check("sync: local mode confirms queue", localRun.mode === "local" && localRun.failed === 0, JSON.stringify(localRun));
+  check("sync: local mode empties pending", (await pendingCount()) === 0, String(await pendingCount()));
+
+  // Remote mode with a mock server.
+  await db.settings.put({ ...cfgBase, serverUrl: "https://sync.example.test", syncToken: "tok-123" });
+  const calls: { url: string; method: string; body?: any; auth?: string }[] = [];
+  const realFetch = globalThis.fetch;
+  let ackMode: "first-only" | "all" | "fail" = "first-only";
+  let pullPayload: any = { cursor: "cur-1", changes: {} };
+  (globalThis as any).fetch = async (input: any, init?: RequestInit) => {
+    const url = String(input);
+    const method = (init?.method ?? "GET").toUpperCase();
+    const headers = (init?.headers ?? {}) as Record<string, string>;
+    calls.push({ url, method, body: init?.body ? JSON.parse(String(init.body)) : undefined, auth: headers.Authorization });
+    if (ackMode === "fail") return new Response("boom", { status: 500 });
+    if (method === "POST") {
+      const events = JSON.parse(String(init!.body)).events as { event_id: string }[];
+      const ack = ackMode === "first-only" ? events.slice(0, 1).map((e) => e.event_id) : events.map((e) => e.event_id);
+      return new Response(JSON.stringify({ ack, cursor: "cur-push" }), { status: 200, headers: { "Content-Type": "application/json" } });
+    }
+    return new Response(JSON.stringify(pullPayload), { status: 200, headers: { "Content-Type": "application/json" } });
+  };
+
+  await enqueue("vouchers", "v-a", "upsert", { id: "v-a" });
+  await enqueue("vouchers", "v-b", "upsert", { id: "v-b" });
+  const push1 = await processOutbox();
+  check("sync: push sends batch with Bearer token", calls.some((c) => c.method === "POST" && c.auth === "Bearer tok-123" && c.body?.device_id), JSON.stringify(calls[0]));
+  check("sync: push body carries events", calls[0].body?.events?.length === 2 && !!calls[0].body.events[0].event_id, JSON.stringify(calls[0].body).slice(0, 160));
+  check("sync: partial ack -> 1 sent, 1 failed", push1.sent === 1 && push1.failed === 1, JSON.stringify(push1));
+  check("sync: cursor stored from push response", (await db.settings.get("singleton"))?.syncCursor === "cur-push", String((await db.settings.get("singleton"))?.syncCursor));
+  ackMode = "all";
+  const push2 = await processOutbox();
+  check("sync: retry delivers the failed event", push2.sent === 1 && push2.failed === 0, JSON.stringify(push2));
+  const summary = await outboxSummary();
+  check("sync: outbox summary reconciled", summary.pending === 0 && summary.error === 0 && summary.synced >= 3, JSON.stringify(summary));
+  check("sync: no duplicates re-sent", calls.filter((c) => c.method === "POST").length === 2, String(calls.filter((c) => c.method === "POST").length));
+
+  // Pull: newer remote row applies, older one is a conflict (last-write-wins).
+  const nowMs = Date.now();
+  const existing = (await db.items.get("it-1"))!;
+  await db.items.put({ ...existing, name: "شعور (معدّل محلياً)", updatedAt: nowMs } as any);
+  pullPayload = {
+    cursor: "cur-2",
+    changes: {
+      items: [
+        { ...existing, name: "قديم من الخادم", updatedAt: nowMs - 60_000 }, // older -> conflict
+        { ...existing, name: "شعور (من الخادم)", updatedAt: nowMs + 60_000 }, // newer -> applied
+        { ...existing, id: "it-remote-9", name: "صنف وارد", updatedAt: nowMs + 1000 },
+      ],
+      vouchers: [],
+      unknown_table: [{ id: "x" }],
+    },
+  };
+  const pull = await pullRemote();
+  check("sync: pull applies newer rows", pull.applied === 2 && !pull.error, JSON.stringify(pull));
+  check("sync: pull counts LWW conflict", pull.conflicts === 1, JSON.stringify(pull));
+  check("sync: newer remote value wins", (await db.items.get("it-1"))!.name === "شعور (من الخادم)", (await db.items.get("it-1"))!.name);
+  check("sync: new remote row inserted", (await db.items.get("it-remote-9"))?.name === "صنف وارد");
+  check("sync: pull stores cursor", (await db.settings.get("singleton"))?.syncCursor === "cur-2", String((await db.settings.get("singleton"))?.syncCursor));
+  check("sync: pull GET uses cursor", calls.some((c) => c.method === "GET" && c.url.includes("cursor=cur-push")), calls.map((c) => c.url).join(" | "));
+
+  // applyRemoteChanges: inventory keyed by `key`, non-objects ignored
+  const invRes = await applyRemoteChanges({
+    inventory: [{ key: "k|x|y|w|l|b|raw", qty: 5, updatedAt: nowMs + 5000, itemId: "it-1", size: "x", packageType: "y", warehouseId: "w", location: "l", batchNo: "b", stage: "raw", avgCost: 1, qualityStatus: "passed" }],
+    bogus: [{ id: "nope" }],
+  });
+  check("sync: inventory pulled by key", invRes.applied === 1 && (await db.inventory.get("k|x|y|w|l|b|raw"))?.qty === 5, JSON.stringify(invRes));
+
+  // Full cycle: push + pull, reports both directions, records lastSyncAt.
+  pullPayload = { cursor: "cur-3", changes: {} };
+  await enqueue("vouchers", "v-c", "upsert", { id: "v-c" });
+  const cyc = await syncCycle();
+  check("sync: cycle reports remote mode", cyc.mode === "remote" && cyc.pushed === 1 && cyc.failed === 0 && cyc.pulled === 0, JSON.stringify(cyc));
+  check("sync: cycle records lastSyncAt", typeof (await db.settings.get("singleton"))?.lastSyncAt === "number");
+
+  // Network failure: events are marked error, not lost.
+  ackMode = "fail";
+  await enqueue("vouchers", "v-d", "upsert", { id: "v-d" });
+  const failRun = await syncCycle();
+  check("sync: network failure marks error", failRun.failed === 1 && failRun.pushed === 0, JSON.stringify(failRun));
+  const failedItems = await db.outbox.where("state").equals("error").toArray();
+  check("sync: failed event kept with lastError", failedItems.length >= 1 && !!failedItems[0].lastError, JSON.stringify(failedItems[0] ?? {}));
+  ackMode = "all";
+  // Failed events are not auto-retried by processOutbox (which reads pending only)
+  // — put them back manually as the UI's retry would.
+  for (const f of failedItems) await db.outbox.update(f.id, { state: "pending" });
+  const retry = await processOutbox();
+  check("sync: error retry succeeds", retry.failed === 0, JSON.stringify(retry));
+  (globalThis as any).fetch = realFetch;
+
+  // Back to local mode for any later steps.
+  await db.settings.put(cfgBase);
+
+  // ---------------------------------------------------------------------
+  // Device capability probes degrade safely in Node (no DOM / no WebAuthn)
+  // ---------------------------------------------------------------------
+  check("biometric: unsupported without WebAuthn", bio.supported() === false && bio.loadBinding() === null, "");
+  const bioReg = await bio.register({ id: "u-admin", username: "admin", displayName: "Admin" });
+  check("biometric: register returns typed error", bioReg.ok === false && bioReg.error === "unsupported", JSON.stringify(bioReg));
+  check("barcode: no scanner available in Node", canScan() === false && getDetector() === null && isNativeScanAvailable() === false, "");
+  check("perf: init is a no-op without window", (initPerf(), resetPerf(), true));
+  const rep = JSON.parse(perfReport({ rows: 1 }));
+  check("perf: report is valid JSON", rep && "lcp_ms" in rep && rep.rows === 1, String(perfReport()).slice(0, 80));
+  check("perf: ratings thresholds", rateLcp(1000) === "good" && rateLcp(3000) === "warn" && rateLcp(9000) === "bad" && rateCls(0.5) === "bad" && rateInp(250) === "warn", "");
 
   console.log(failures === 0 ? "\nALL SMOKE TESTS PASSED" : `\n${failures} FAILURE(S)`);
   process.exit(failures === 0 ? 0 : 1);

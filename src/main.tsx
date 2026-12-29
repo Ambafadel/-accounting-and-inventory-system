@@ -1,6 +1,7 @@
 import React from "react";
 import ReactDOM from "react-dom/client";
 import App from "./App";
+import { initPwa } from "./lib/pwa";
 import "./index.css";
 
 ReactDOM.createRoot(document.getElementById("root")!).render(
@@ -9,13 +10,7 @@ ReactDOM.createRoot(document.getElementById("root")!).render(
   </React.StrictMode>,
 );
 
-// Register the offline-shell service worker (production builds only; the dev
-// server has no stable asset URLs to cache).
-const isProd = !!(import.meta as { env?: { PROD?: boolean } }).env?.PROD;
-if (isProd && typeof navigator !== "undefined" && "serviceWorker" in navigator) {
-  window.addEventListener("load", () => {
-    navigator.serviceWorker.register("/sw.js").catch(() => {
-      /* offline caching is an enhancement, never a hard dependency */
-    });
-  });
-}
+// PWA glue: install prompt (beforeinstallprompt), service-worker registration
+// with an update banner, and offline-ready state. Registration only happens in
+// production builds (the dev server has no stable asset URLs to cache).
+initPwa();

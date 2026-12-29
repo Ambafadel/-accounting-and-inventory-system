@@ -1,7 +1,7 @@
 import { create } from "zustand";
 import { db } from "@/db/schema";
 import type {
-  AlertItem, Batch, Item, InventoryBalance, Party, Voucher, VoucherLine, Warehouse,
+  AlertItem, Batch, Facility, Item, InventoryBalance, Party, Voucher, VoucherLine, Warehouse,
   SizeOption, PackageOption,
 } from "@/types";
 
@@ -21,6 +21,10 @@ import type {
 
 export interface DataState {
   ready: boolean;
+  /** Branding block shown on the home screen + top bar (name, description, logo). */
+  facility: Facility | null;
+  /** Duration of the last full cache load in ms (shown in the perf panel). */
+  loadMs: number;
   vouchers: Voucher[];
   lines: VoucherLine[];
   inventory: InventoryBalance[];
@@ -50,6 +54,8 @@ const indexLines = (lines: VoucherLine[]) => {
 
 export const useData = create<DataState>((set) => ({
   ready: false,
+  facility: null,
+  loadMs: 0,
   vouchers: [],
   lines: [],
   inventory: [],
@@ -64,7 +70,9 @@ export const useData = create<DataState>((set) => ({
   qtyByVoucher: {},
 
   load: async () => {
-    const [vouchers, lines, inventory, items, parties, warehouses, sizes, packages, batches, alerts] = await Promise.all([
+    const startedAt = typeof performance !== "undefined" ? performance.now() : Date.now();
+    const [facilityRows, vouchers, lines, inventory, items, parties, warehouses, sizes, packages, batches, alerts] = await Promise.all([
+      db.facilities.toArray(),
       db.vouchers.toArray(),
       db.voucherLines.toArray(),
       db.inventory.toArray(),
@@ -77,12 +85,30 @@ export const useData = create<DataState>((set) => ({
       db.alerts.toArray(),
     ]);
     const { linesByVoucher, qtyByVoucher } = indexLines(lines);
+    const endedAt = typeof performance !== "undefined" ? performance.now() : Date.now();
     set({
-      ready: true, vouchers, lines, inventory, items, parties, warehouses, sizes, packages, batches, alerts,
-      linesByVoucher, qtyByVoucher,
+      ready: true, facility: facilityRows[0] ?? null, loadMs: Math.round(endedAt - startedAt),
+      vouchers, lines, inventory, items, parties, warehouses,
+      sizes, packages, batches, alerts, linesByVoucher, qtyByVoucher,
     });
   },
 }));
+
+/**
+ * Push a just-saved facility into the cache. Settings calls this after saving so
+ * the home screen / top bar re-brand instantly without a page reload.
+ */
+export function setFacility(facility: Facility | null): void {
+  useData.setState({ facility });
+}
+
+/** Re-read the facility row (e.g. after an import/restore). */
+export async function refreshFacility(): Promise<Facility | null> {
+  const rows = await db.facilities.toArray();
+  const facility = rows[0] ?? null;
+  useData.setState({ facility });
+  return facility;
+}
 
 /** Reload only what changed after a voucher post / count approval. */
 export async function refreshHot(): Promise<void> {

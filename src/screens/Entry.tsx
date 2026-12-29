@@ -10,9 +10,10 @@ import { canModifyVoucher } from "@/domain/closure";
 import { enqueue } from "@/domain/sync";
 import { refreshHot, useData } from "@/store/data";
 import { Card, Btn, Field, Input, Select, Tabs, Badge, Toast, Empty } from "@/components/ui";
+import ScanModal from "@/components/ScanModal";
 import {
   IconReceipt, IconPackagePlus, IconTruck, IconPlus, IconSave, IconFilePen, IconCheckCheck,
-  IconRefresh, IconX, IconClipboardList,
+  IconRefresh, IconX, IconClipboardList, IconScan,
 } from "@/components/icons";
 import type { Voucher, VoucherLine, VoucherType, PackingReceiptLink } from "@/types";
 
@@ -56,6 +57,7 @@ export default function Entry() {
   const [msg, setMsg] = useState("");
   const [saving, setSaving] = useState(false);
   const [drafts, setDrafts] = useState<Voucher[]>([]);
+  const [scanIdx, setScanIdx] = useState<number | null>(null);
 
   // Reference lists come from the shared cache (loaded once at boot).
   useEffect(() => {
@@ -303,10 +305,18 @@ export default function Entry() {
           {lines.map((l, idx) => (
             <div key={idx} className="animate-enter-up grid grid-cols-2 gap-2 rounded-xl bg-slate-100 p-2 transition-colors hover:bg-slate-100/70 sm:grid-cols-4 dark:bg-slate-800/50">
               <Field label={t("entry_item")}>
-                <Select value={l.itemId} onChange={(e) => updateLine(idx, { itemId: e.target.value })}>
-                  <option value="">—</option>
-                  {items.map((i) => <option key={i.id} value={i.id}>{i.name} ({i.code})</option>)}
-                </Select>
+                <div className="flex gap-1">
+                  <Select value={l.itemId} onChange={(e) => updateLine(idx, { itemId: e.target.value })} className="min-w-0 flex-1">
+                    <option value="">—</option>
+                    {items.map((i) => <option key={i.id} value={i.id}>{i.name} ({i.code})</option>)}
+                  </Select>
+                  <button
+                    type="button" onClick={() => setScanIdx(idx)} title={t("summary_scan")} aria-label={t("summary_scan")}
+                    className="flex w-9 shrink-0 items-center justify-center rounded-lg bg-teal-600/15 text-teal-600 transition-colors hover:bg-teal-600/25 dark:text-teal-300"
+                  >
+                    <IconScan size={16} />
+                  </button>
+                </div>
               </Field>
               <Field label={t("entry_size")}>
                 <Select value={l.size} onChange={(e) => updateLine(idx, { size: e.target.value })}>
@@ -389,6 +399,19 @@ export default function Entry() {
           </div>
         </Card>
       )}
+
+      <ScanModal
+        open={scanIdx !== null}
+        onClose={() => setScanIdx(null)}
+        onDetected={(code) => {
+          // Match by barcode or SKU; if nothing matches, keep focus on the row
+          // and show a hint so the user can pick manually.
+          const hit = items.find((i) => (i.barcode ?? "") === code) ?? items.find((i) => i.code.toLowerCase() === code.toLowerCase())
+            ?? items.find((i) => (i.barcode ?? "").includes(code) || code.includes(i.code));
+          if (hit && scanIdx !== null) updateLine(scanIdx, { itemId: hit.id });
+          else setMsg(`${t("scan_none")}: ${code}`);
+        }}
+      />
 
       <div className="sticky bottom-0 z-10 -mx-1 flex flex-wrap items-center gap-2 rounded-xl border-t border-slate-200/80 bg-white/90 px-1 py-2 backdrop-blur dark:border-slate-700/60 dark:bg-slate-950/80">
         <Btn icon={<IconSave />} loading={saving} onClick={() => save(false)}>{t("save")} · {t("posted")}</Btn>

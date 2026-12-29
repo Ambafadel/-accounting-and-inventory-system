@@ -4,8 +4,10 @@ import { useI18n } from "@/i18n";
 import { useSession } from "@/store/session";
 import { db } from "@/db/schema";
 import { pendingCount } from "@/domain/sync";
-import { IconSearch, IconBell, IconCloud, IconCloudCheck, IconSun, IconMoon, IconLock, IconLogout, IconLanguages, IconFish } from "@/components/icons";
-import type { Facility } from "@/types";
+import { useData } from "@/store/data";
+import BrandMark from "@/components/BrandMark";
+import { IconSearch, IconBell, IconCloud, IconCloudCheck, IconSun, IconMoon, IconLock, IconLogout, IconLanguages, IconRocket } from "@/components/icons";
+import { usePwa } from "@/lib/pwa";
 
 const iconBtn =
   "flex h-9 w-9 items-center justify-center rounded-xl bg-slate-100 text-slate-600 transition-all duration-150 hover:bg-slate-200 active:scale-95 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-slate-700";
@@ -13,13 +15,16 @@ const iconBtn =
 export default function TopBar() {
   const { t, locale, setLocale } = useI18n();
   const { currentUser, theme, lock, logout, setTheme } = useSession();
-  const [facility, setFacility] = useState<Facility | null>(null);
+  // Facility branding lives in the shared cache so Settings saves show up here
+  // instantly (no re-query, no reload).
+  const facility = useData((s) => s.facility);
+  const canInstall = usePwa((s) => s.canInstall);
+  const promptInstall = usePwa((s) => s.promptInstall);
   const [pending, setPending] = useState(0);
   const [alerts, setAlerts] = useState(0);
   const navigate = useNavigate();
 
   useEffect(() => {
-    db.facilities.toArray().then((f) => setFacility(f[0] ?? null));
     pendingCount().then(setPending);
     db.alerts.count().then(setAlerts);
     // Refresh counters on a slower cadence: this runs while the user works, so
@@ -35,11 +40,11 @@ export default function TopBar() {
     <header className="sticky top-0 z-40 border-b border-slate-200/80 bg-white/85 backdrop-blur-md dark:border-slate-700/60 dark:bg-slate-900/85">
       <div className="mx-auto flex max-w-6xl items-center gap-1.5 px-3 py-2">
         <button onClick={() => navigate("/")} className="group flex min-w-0 items-center gap-2 text-start">
-          <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-teal-500 to-teal-700 text-white shadow-sm shadow-teal-900/30 transition-transform duration-200 group-active:scale-95">
-            <IconFish size={20} />
-          </span>
+          <BrandMark facility={facility} size="sm" className="transition-transform duration-200 group-active:scale-95" />
           <span className="min-w-0 leading-tight">
-            <span className="block truncate text-sm font-bold text-slate-800 dark:text-slate-100">{t("appName")}</span>
+            <span className="block truncate text-sm font-bold text-slate-800 dark:text-slate-100">
+              {facility?.name || t("appName")}
+            </span>
             <span className="block truncate text-[10px] text-slate-400">
               {facility ? `${facility.governorate} · ${facility.district}` : t("facility")}
             </span>
@@ -47,6 +52,17 @@ export default function TopBar() {
         </button>
 
         <div className="flex-1" />
+
+        {canInstall && (
+          <button
+            onClick={() => void promptInstall()}
+            className="flex h-9 items-center gap-1 rounded-xl bg-teal-600 px-2.5 text-xs font-bold text-white shadow-sm shadow-teal-900/30 transition-all duration-150 hover:bg-teal-500 active:scale-95"
+            title={t("install_app")} aria-label={t("install_app")}
+          >
+            <IconRocket size={15} />
+            <span className="hidden sm:inline">{t("install_app")}</span>
+          </button>
+        )}
 
         <button onClick={() => navigate("/summary")} className={`${iconBtn} hidden sm:flex`} title={t("search")} aria-label={t("search")}>
           <IconSearch size={18} />

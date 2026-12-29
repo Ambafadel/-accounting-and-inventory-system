@@ -31,7 +31,14 @@ export interface Facility {
   district: string; // سيحوت
   phone: string;
   operationDate: string; // ISO date the system went live
+  /** Short monogram / fallback text used when no logo image is uploaded. */
   logoText?: string;
+  /** Short description shown on the dashboard under the facility name. */
+  description?: string;
+  /** Uploaded logo, downscaled and stored locally as a data URL (works offline). */
+  logoDataUrl?: string;
+  /** Last modification time — used by the sync engine's last-write-wins merge. */
+  updatedAt?: number;
 }
 
 export interface User {
@@ -252,6 +259,10 @@ export interface AppSettings {
   serverUrl?: string;
   syncToken?: string; // stored encrypted-at-rest (here: masked in memory)
   autoBackup: boolean;
+  /** Opaque cursor returned by the central server for incremental pulls. */
+  syncCursor?: string;
+  /** Timestamp (ms) of the last successful push/pull cycle. */
+  lastSyncAt?: number;
 }
 
 export interface AlertItem {
