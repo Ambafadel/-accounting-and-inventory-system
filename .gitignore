@@ -1,0 +1,40 @@
+# deps / build output
+node_modules/
+dist/
+dist-ssr/
+*.local
+
+# editor / os
+.vscode/*
+!.vscode/extensions.json
+.idea/
+.DS_Store
+Thumbs.db
+
+# logs
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# capacitor / android build artifacts
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/.idea/
+android/capacitor-cordova-android-plugins/build/
+ios/App/Pods/
+ios/App/App/public/
+*.apk
+*.aab
+*.jks
+*.keystore
+
+# env
+.env
+.env.*
+!.env.example
+
+# typescript incremental build info
+*.tsbuildinfo

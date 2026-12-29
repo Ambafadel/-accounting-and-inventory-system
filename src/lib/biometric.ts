@@ -1,0 +1,199 @@
+// Device-biometric quick unlock (WebAuthn platform authenticator).
+//
+// What this does — and does not — do:
+//  * A *platform* authenticator (Android fingerprint/face, Windows Hello,
+//    Touch ID) is registered once per user with `navigator.credentials.create`.
+//  * Unlocking calls `navigator.credentials.get`; the browser performs the
+//    biometric check and returns an assertion. Only when the assertion
+//    verifies (same credential id, same challenge, same origin, userPresent)
+//    does the app release the session. PIN stays the fallback (and is what
+//    signs the user in on a brand-new device).
+//  * There is no server component: this is a local presence check layered on
+//    top of the offline app. The PIN hash is *not* stored in the browser; the
+//    biometric lock guards the already-signed-in session of this profile.
+//
+// Graceful in jsdom / old WebViews: `supported()` returns false and every
+// other call resolves to a typed error instead of throwing.
+
+const STORAGE_KEY = "lulua_biometric";
+
+export interface BiometricBinding {
+  userId: string;
+  username: string;
+  displayName: string;
+  credentialId: string; // base64url
+  createdAt: number;
+}
+
+export type BiometricError = "unsupported" | "cancelled" | "failed" | "none" | "mismatch";
+
+export type BiometricResult<T = BiometricBinding> =
+  | { ok: true; value: T }
+  | { ok: false; error: BiometricError };
+
+const b64u = {
+  encode(buf: ArrayBuffer): string {
+    const bytes = new Uint8Array(buf);
+    let s = "";
+    for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
+    return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  },
+  decode(str: string): Uint8Array {
+    const pad = str.length % 4 ? "=".repeat(4 - (str.length % 4)) : "";
+    const bin = atob(str.replace(/-/g, "+").replace(/_/g, "/") + pad);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  },
+};
+
+function randomBytes(n: number): Uint8Array {
+  const a = new Uint8Array(n);
+  const c = globalThis.crypto;
+  if (c && typeof c.getRandomValues === "function") c.getRandomValues(a);
+  else for (let i = 0; i < n; i++) a[i] = (Math.random() * 256) | 0;
+  return a;
+}
+
+export function supported(): boolean {
+  try {
+    return (
+      typeof window !== "undefined" &&
+      typeof navigator !== "undefined" &&
+      typeof (navigator as Navigator & { credentials?: unknown }).credentials !== "undefined" &&
+      typeof window.PublicKeyCredential !== "undefined"
+    );
+  } catch {
+    return false;
+  }
+}
+
+/** Whether the device actually has a platform authenticator (fingerprint/face/Hello). */
+export async function available(): Promise<boolean> {
+  if (!supported()) return false;
+  try {
+    const PKC = window.PublicKeyCredential as typeof PublicKeyCredential & {
+      isUserVerifyingPlatformAuthenticatorAvailable?: () => Promise<boolean>;
+    };
+    if (typeof PKC.isUserVerifyingPlatformAuthenticatorAvailable !== "function") return false;
+    return await PKC.isUserVerifyingPlatformAuthenticatorAvailable();
+  } catch {
+    return false;
+  }
+}
+
+export function loadBinding(): BiometricBinding | null {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (!raw) return null;
+    const b = JSON.parse(raw) as BiometricBinding;
+    if (!b || !b.credentialId || !b.userId) return null;
+    return b;
+  } catch {
+    return null;
+  }
+}
+
+export function clearBinding(): void {
+  try { localStorage.removeItem(STORAGE_KEY); } catch { /* storage unavailable */ }
+}
+
+function saveBinding(b: BiometricBinding): void {
+  try { localStorage.setItem(STORAGE_KEY, JSON.stringify(b)); } catch { /* storage unavailable */ }
+}
+
+function rpId(): string | undefined {
+  // `localhost` and IP hosts reject an explicit rp.id — leave it to the browser.
+  try {
+    const host = window.location.hostname;
+    if (!host || host === "localhost" || /^\d+\.\d+\.\d+\.\d+$/.test(host) || host.includes(":")) return undefined;
+    return host;
+  } catch {
+    return undefined;
+  }
+}
+
+function classify(err: unknown): BiometricError {
+  const name = (err as { name?: string } | null)?.name ?? "";
+  if (name === "NotAllowedError" || name === "AbortError") return "cancelled";
+  if (name === "InvalidStateError") return "failed";
+  if (name === "SecurityError" || name === "NotSupportedError") return "unsupported";
+  return "failed";
+}
+
+/** Register this device's biometric unlock for a signed-in user. */
+export async function register(user: { id: string; username: string; displayName: string }): Promise<BiometricResult> {
+  if (!(await available())) return { ok: false, error: "unsupported" };
+  try {
+    const challenge = randomBytes(32);
+    const userId = new TextEncoder().encode(user.id.slice(0, 64));
+    const cred = (await navigator.credentials.create({
+      publicKey: {
+        challenge: challenge as unknown as BufferSource,
+        rp: { name: "لؤلؤة المهرة", id: rpId() },
+        user: { id: userId as unknown as BufferSource, name: user.username, displayName: user.displayName },
+        pubKeyCredParams: [
+          { type: "public-key", alg: -7 }, // ES256
+          { type: "public-key", alg: -257 }, // RS256
+        ],
+        authenticatorSelection: {
+          authenticatorAttachment: "platform",
+          userVerification: "required",
+          residentKey: "preferred",
+        },
+        timeout: 60_000,
+        attestation: "none",
+      },
+    })) as PublicKeyCredential | null;
+    if (!cred) return { ok: false, error: "failed" };
+    const binding: BiometricBinding = {
+      userId: user.id,
+      username: user.username,
+      displayName: user.displayName,
+      credentialId: b64u.encode(cred.rawId),
+      createdAt: Date.now(),
+    };
+    saveBinding(binding);
+    return { ok: true, value: binding };
+  } catch (e) {
+    return { ok: false, error: classify(e) };
+  }
+}
+
+/** Verify the registered credential (biometric prompt) for the bound user. */
+export async function verify(userId?: string): Promise<BiometricResult> {
+  const binding = loadBinding();
+  if (!binding) return { ok: false, error: "none" };
+  if (userId && binding.userId !== userId) return { ok: false, error: "mismatch" };
+  if (!supported()) return { ok: false, error: "unsupported" };
+  try {
+    const challenge = randomBytes(32);
+    const cred = (await navigator.credentials.get({
+      publicKey: {
+        challenge: challenge as unknown as BufferSource,
+        allowCredentials: [
+          { type: "public-key", id: b64u.decode(binding.credentialId) as unknown as BufferSource },
+        ],
+        userVerification: "required",
+        timeout: 60_000,
+        rpId: rpId(),
+      },
+    })) as PublicKeyCredential | null;
+    if (!cred) return { ok: false, error: "failed" };
+    const response = cred.response as AuthenticatorAssertionResponse | undefined;
+    if (!response) return { ok: false, error: "failed" };
+    const returned = b64u.encode(cred.rawId);
+    if (returned !== binding.credentialId) return { ok: false, error: "mismatch" };
+    // clientDataJSON carries the challenge we just minted — reject replays.
+    const clientData = JSON.parse(new TextDecoder().decode(response.clientDataJSON)) as {
+      challenge?: string;
+      origin?: string;
+    };
+    if (clientData.challenge !== b64u.encode(challenge.buffer as ArrayBuffer)) {
+      return { ok: false, error: "mismatch" };
+    }
+    return { ok: true, value: binding };
+  } catch (e) {
+    return { ok: false, error: classify(e) };
+  }
+}

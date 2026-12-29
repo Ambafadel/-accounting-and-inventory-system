@@ -1,0 +1,45 @@
+{
+  "name": "lulua-almahrah",
+  "version": "1.1.0",
+  "private": true,
+  "description": "لؤلؤة المهرة — Offline-first accounting & inventory system for fish & marine products (Android / PWA).",
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host 0.0.0.0",
+    "build": "tsc --noEmit -p tsconfig.json && vite build",
+    "preview": "vite preview --host 0.0.0.0",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "smoke": "tsx --tsconfig tsconfig.json scripts/smoke.ts",
+    "test": "tsx --tsconfig tsconfig.json scripts/smoke.ts && tsx --tsconfig tsconfig.json scripts/render.tsx && tsx --tsconfig tsconfig.json scripts/bench.ts",
+    "test:smoke": "tsx --tsconfig tsconfig.json scripts/smoke.ts",
+    "test:render": "tsx --tsconfig tsconfig.json scripts/render.tsx",
+    "bench": "tsx --tsconfig tsconfig.json scripts/bench.ts"
+  },
+  "dependencies": {
+    "dexie": "^4.0.8",
+    "jspdf": "^2.5.2",
+    "jspdf-autotable": "^3.8.4",
+    "lucide-react": "^1.96.0",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "react-router-dom": "^6.26.2",
+    "xlsx": "^0.18.5",
+    "zustand": "^4.5.5"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "^6.1.2",
+    "@capacitor/core": "^6.1.2",
+    "@types/jsdom": "^30.0.0",
+    "@types/react": "^18.3.5",
+    "@types/react-dom": "^18.3.0",
+    "@vitejs/plugin-react": "^4.3.1",
+    "autoprefixer": "^10.4.20",
+    "fake-indexeddb": "^6.2.9",
+    "jsdom": "^31.3.0",
+    "postcss": "^8.4.47",
+    "tailwindcss": "^3.4.13",
+    "tsx": "^4.23.18",
+    "typescript": "^5.6.2",
+    "vite": "^5.4.8"
+  }
+}
