@@ -83,9 +83,12 @@ src/
 - ملف `.github/workflows/android.yml` يبني APK عند كل دفعة إلى `main` أو فروع `arena/**` أو يدوياً من تبويب **Actions → Build Android APK → Run workflow**.
 - الناتج يُرفَع كمُرفق في إصدار دائم باسم `apk-latest`، ورابط التحميل المباشر الثابت:
 
-  **`https://github.com/Ambafadel/-accounting-and-inventory-system/releases/download/apk-latest/lulua-almahrah.apk`**
+  **https://github.com/Ambafadel/-accounting-and-inventory-system/releases/download/apk-latest/lulua-almahrah.apk**
+
+  صفحة الإصدار: **https://github.com/Ambafadel/-accounting-and-inventory-system/releases/tag/apk-latest**
 
   (مع ملف تحقق `lulua-almahrah.apk.sha256` بجانبه، وكذلك كمُرفق Artifact لكل تشغيل.)
+  ✅ **أول بناء ناجح:** تشغيل #2 (`52635845430`) — APK بحجم ~16.6 م.ب، يبني في ~1 دقيقة 50 ثانية.
 - الـ APK موقّع بمفتاح debug فيُثبَّت على أي جهاز بعد السماح بـ «تثبيت تطبيقات غير معروفة»، ولا يصلح للنشر على Google Play.
 
 ### ب) بناء محلي (يتطلب JDK 17 + Android SDK 34)
