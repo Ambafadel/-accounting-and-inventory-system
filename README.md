@@ -75,27 +75,44 @@ src/
 
 ---
 
-## 4) التحويل إلى تطبيق أندرويد (APK)
+## 4) تطبيق أندرويد (APK)
 
-المشروع مهيأ لـ Capacitor (`capacitor.config.ts`: `appId = com.almahrah.lulua`، `webDir = dist`).
+المشروع يتضمّن الآن مشروع أندرويد أصلي كاملاً في `android/` (Capacitor 6، Android SDK 34، minSdk 22) مع بلوجن **ML Kit لقراءة الباركود** مدمجاً.
 
+### أ) بناء تلقائي عبر GitHub Actions (بدون أي أدوات على جهازك)
+- ملف `.github/workflows/android.yml` يبني APK عند كل دفعة إلى `main` أو فروع `arena/**` أو يدوياً من تبويب **Actions → Build Android APK → Run workflow**.
+- الناتج يُرفَع كمُرفق في إصدار دائم باسم `apk-latest`، ورابط التحميل المباشر الثابت:
+
+  **`https://github.com/Ambafadel/-accounting-and-inventory-system/releases/download/apk-latest/lulua-almahrah.apk`**
+
+  (مع ملف تحقق `lulua-almahrah.apk.sha256` بجانبه، وكذلك كمُرفق Artifact لكل تشغيل.)
+- الـ APK موقّع بمفتاح debug فيُثبَّت على أي جهاز بعد السماح بـ «تثبيت تطبيقات غير معروفة»، ولا يصلح للنشر على Google Play.
+
+### ب) بناء محلي (يتطلب JDK 17 + Android SDK 34)
 ```bash
-npm run build
-npx cap add android          # مرة واحدة (يتطلب Android Studio + JDK 17 + Android SDK)
-npx cap sync android
-npx cap open android         # Build → Generate Signed Bundle / APK
+npm install
+npm run android:apk        # = npm run build && cap sync android && ./gradlew assembleDebug
+# الناتج: out/lulua-almahrah.apk
+```
+أو خطوة بخطوة:
+```bash
+npm run build                        # ينتج dist/
+npx cap sync android                 # ينسخ dist إلى android/app/src/main/assets/public ويحدّث البلوجنات
+cd android && ./gradlew assembleDebug
 ```
 
-**قراءة الباركود أصلية (اختياري، موصى به للنسخة المبنية):** ثبّت بلوجن ML Kit ثم أعد المزامنة — يتعرّف التطبيق عليه تلقائياً دون تعديل كود:
+### ج) ما تم تجهيزه في مشروع أندرويد
+- **الأيقونات:** أيقونات التطبيق (legacy + adaptive foreground/background بكل الكثافات mdpi…xxxhdpi) مولّدة من شعار التطبيق، وخلفية التطبيق داكنة `#0F172A` مع شعار Splash.
+- **الصلاحيات:** `INTERNET` + `CAMERA` + `FLASHLIGHT`، و`<meta-data android:name="com.google.mlkit.vision.DEPENDENCIES" android:value="barcode_ui"/>` لتضمين نموذج ML Kit داخل الـ APK (يعمل دون إنترنت).
+- **الباركود:** بلوجن `@capacitor-mlkit/barcode-scanning@6.2.0` مضاف في `package.json` ومربوط في `src/lib/barcode.ts`؛ في المتصفح يتحوّل تلقائياً إلى `BarcodeDetector`، وفي التطبيق يفتح ماسح ML Kit الأصلي.
+- **الرقم/الإصدار:** `versionName "1.1.0"` و`versionCode 2` في `android/app/build.gradle`.
+- **التوقيع:** نسخة release تُوقَّع بمفتاح debug للتمكين الفوري؛ للنشر على Play استبدلها بمفتاح إصدار حقيقي (أنشئ `.jks` وعرّفه في `signingConfigs.release` ثم بدّل السطر في `buildTypes.release`).
 
+### د) للنشر على Google Play لاحقاً (AAB)
 ```bash
-npm i @capacitor-mlkit/barcode-scanning
-npx cap sync android
+cd android && ./gradlew bundleRelease
+# الناتج: android/app/build/outputs/bundle/release/app-release.aab
 ```
-
-بدون البلوجن يستخدم التطبيق `BarcodeDetector` + الكاميرا في WebView، أو الإدخال اليدوي دائماً.
-
-التطبيق يعمل بالكامل دون اتصال داخل الحاوية، ويستخدم نفس قاعدة IndexedDB المحلية.
 
 ---
 

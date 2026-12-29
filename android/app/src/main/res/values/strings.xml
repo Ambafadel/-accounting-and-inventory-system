@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">لؤلؤة المهرة</string>
+    <string name="title_activity_main">لؤلؤة المهرة</string>
+    <string name="package_name">com.almahrah.lulua</string>
+    <string name="custom_url_scheme">com.almahrah.lulua</string>
+</resources>

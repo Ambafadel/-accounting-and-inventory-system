@@ -13,9 +13,13 @@
     "test": "tsx --tsconfig tsconfig.json scripts/smoke.ts && tsx --tsconfig tsconfig.json scripts/render.tsx && tsx --tsconfig tsconfig.json scripts/bench.ts",
     "test:smoke": "tsx --tsconfig tsconfig.json scripts/smoke.ts",
     "test:render": "tsx --tsconfig tsconfig.json scripts/render.tsx",
-    "bench": "tsx --tsconfig tsconfig.json scripts/bench.ts"
+    "bench": "tsx --tsconfig tsconfig.json scripts/bench.ts",
+    "android:sync": "npm run build && cap sync android",
+    "android:apk": "bash scripts/build-apk.sh"
   },
   "dependencies": {
+    "@capacitor-mlkit/barcode-scanning": "^6.2.0",
+    "@capacitor/core": "^6.1.2",
     "dexie": "^4.0.8",
     "jspdf": "^2.5.2",
     "jspdf-autotable": "^3.8.4",
@@ -27,8 +31,8 @@
     "zustand": "^4.5.5"
   },
   "devDependencies": {
+    "@capacitor/android": "^6.2.4",
     "@capacitor/cli": "^6.1.2",
-    "@capacitor/core": "^6.1.2",
     "@types/jsdom": "^30.0.0",
     "@types/react": "^18.3.5",
     "@types/react-dom": "^18.3.0",
