@@ -3,9 +3,13 @@ import { useI18n } from "@/i18n";
 import { db } from "@/db/schema";
 import { kg, num, date } from "@/lib/format";
 import { Card, Tabs, Badge, Empty, Btn, Input, Field, SeverityIcon, Toast } from "@/components/ui";
+import AlertFixModal from "@/components/AlertFixModal";
+import ShareButton from "@/components/ShareButton";
 import {
   IconShield, IconClipboardCheck, IconHistory, IconLayers, IconSnowflake, IconAlert, IconCheckCheck,
 } from "@/components/icons";
+import { exportPdf } from "@/lib/export";
+import type { AlertItem } from "@/types";
 import { useSession, can } from "@/store/session";
 import { uid } from "@/lib/format";
 import { enqueue } from "@/domain/sync";
@@ -30,6 +34,7 @@ export default function Control() {
   const [unmatchedOnly, setUnmatchedOnly] = useState(false);
   const [msg, setMsg] = useState("");
   const [limit, setLimit] = useState(50);
+  const [fixAlert, setFixAlert] = useState<AlertItem | null>(null);
   const { currentUser } = useSession();
 
   const load = () => {
@@ -130,6 +135,17 @@ export default function Control() {
           </div>
           <div className="mb-2 flex flex-wrap items-center gap-2">
             <Btn icon={<IconCheckCheck />} onClick={approveCount} disabled={countedRows.length === 0}>{t("control_approve")} ({countedRows.length})</Btn>
+            <ShareButton
+              size="sm"
+              variant="ghost"
+              label={t("share")}
+              action={() => exportPdf(
+                `inventory-${new Date().toISOString().slice(0, 10)}.pdf`,
+                t("control_inventory"),
+                [t("entry_item"), t("entry_batch"), t("entry_size"), t("entry_package"), t("entry_qty")],
+                diffs.map((d) => [itemName(d.row.itemId), d.row.batchNo, d.row.size, d.row.packageType, kg(d.row.qty, locale)]),
+              )}
+            />
             {msg && <Toast tone={msg.includes("—") ? "warn" : "ok"}>{msg}</Toast>}
           </div>
           <div className="space-y-1">
@@ -164,6 +180,19 @@ export default function Control() {
 
       {tab === "ledger" && (
         <Card>
+          <div className="mb-2 flex justify-end">
+            <ShareButton
+              size="sm"
+              variant="ghost"
+              label={t("share")}
+              action={() => exportPdf(
+                `ledger-${new Date().toISOString().slice(0, 10)}.pdf`,
+                t("stock_lastMovements"),
+                [t("entry_date"), t("entry_item"), t("entry_batch"), t("entry_qty")],
+                movements.map((m) => [date(m.at, locale), itemName(m.itemId), m.batchNo, kg(m.delta, locale)]),
+              )}
+            />
+          </div>
           {movements.length === 0 ? <Empty text={t("empty")} /> : (
             <div className="overflow-x-auto">
               <table className="w-full text-xs">
@@ -197,6 +226,19 @@ export default function Control() {
 
       {tab === "batches" && (
         <Card>
+          <div className="mb-2 flex justify-end">
+            <ShareButton
+              size="sm"
+              variant="ghost"
+              label={t("share")}
+              action={() => exportPdf(
+                `batches-${new Date().toISOString().slice(0, 10)}.pdf`,
+                t("control_batches"),
+                [t("entry_batch"), t("entry_item"), t("entry_qty"), t("entry_quality")],
+                batches.map((b) => [b.batchNo, itemName(b.itemId), kg(b.remainingQty, locale), b.qualityStatus]),
+              )}
+            />
+          </div>
           {batches.length === 0 ? <Empty text={t("empty")} /> : (
             <div className="space-y-1">
               {batches.map((b) => (
@@ -214,6 +256,19 @@ export default function Control() {
 
       {tab === "fefo" && (
         <Card>
+          <div className="mb-2 flex justify-end">
+            <ShareButton
+              size="sm"
+              variant="ghost"
+              label={t("share")}
+              action={() => exportPdf(
+                `fefo-${new Date().toISOString().slice(0, 10)}.pdf`,
+                t("control_fefo"),
+                [t("entry_batch"), t("entry_item"), t("alert_new_expiry")],
+                fefo.map((b) => [b.batchNo, itemName(b.itemId), date(b.expiryDate ?? "", locale)]),
+              )}
+            />
+          </div>
           {fefo.length === 0 ? <Empty text={t("empty")} /> : (
             <div className="space-y-1">
               {fefo.map((b) => {
@@ -234,19 +289,48 @@ export default function Control() {
 
       {tab === "exceptions" && (
         <Card>
+          <div className="mb-2 flex flex-wrap items-center justify-end gap-2">
+            <ShareButton
+              size="sm"
+              label={t("share_report")}
+              action={() => exportPdf(
+                `exceptions-${new Date().toISOString().slice(0, 10)}.pdf`,
+                t("control_exceptions"),
+                [t("alerts"), t("entry_docStatus")],
+                alerts.map((a) => [a.title, a.detail ?? date(a.at, locale)]),
+              )}
+            />
+          </div>
           {alerts.length === 0 ? <Empty text={t("empty")} /> : (
             <div className="space-y-1">
               {alerts.map((a) => (
-                <div key={a.id} className="animate-enter flex items-center gap-2 rounded-lg bg-slate-100 px-2.5 py-1.5 text-xs transition-colors hover:bg-slate-200/60 dark:bg-slate-800/50 dark:hover:bg-slate-800">
+                <button
+                  key={a.id}
+                  type="button"
+                  onClick={() => setFixAlert(a)}
+                  title={t("alert_action")}
+                  className="animate-enter flex w-full items-center gap-2 rounded-lg bg-slate-100 px-2.5 py-1.5 text-start text-xs transition-colors hover:bg-slate-200/60 active:scale-[0.99] dark:bg-slate-800/50 dark:hover:bg-slate-800"
+                >
                   <SeverityIcon severity={a.severity} />
                   <span className="flex-1 text-slate-700 dark:text-slate-200">{a.title}</span>
                   <span className="text-slate-500">{a.detail ?? date(a.at, locale)}</span>
-                </div>
+                </button>
               ))}
             </div>
           )}
         </Card>
       )}
+
+      <AlertFixModal
+        alert={fixAlert}
+        open={!!fixAlert}
+        onClose={() => setFixAlert(null)}
+        onFixed={() => {
+          // alerts were rebuilt by the fix: refresh the cached list + local copy
+          void refreshHot();
+          useData.getState().load();
+        }}
+      />
     </div>
   );
 }

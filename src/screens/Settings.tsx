@@ -7,6 +7,8 @@ import { hashPin, randomSalt, maskToken } from "@/domain/security";
 import { enqueue, pendingCount, syncCycle, syncConfig, outboxSummary, pullRemote, retryErrors } from "@/domain/sync";
 import { closePeriod, reopenPeriod } from "@/domain/closure";
 import { exportExcel, importExcel, downloadJson } from "@/lib/export";
+import ShareButton from "@/components/ShareButton";
+import { shareText } from "@/lib/share";
 import { Card, Tabs, Btn, Field, Input, Select, Badge, Empty, Kpi, Toast, Skeleton } from "@/components/ui";
 import {
   IconSettings, IconWarehouse, IconUsers, IconCalculator, IconDatabase, IconCloud, IconSave, IconUserPlus,
@@ -186,7 +188,10 @@ export default function Settings() {
     if (!currentUser) { flash("warn", t("biometric_needPin")); return; }
     setBioBusy(true);
     try {
-      const r = await bio.register({ id: currentUser.id, username: currentUser.username, displayName: currentUser.displayName });
+      const r = await bio.register(
+        { id: currentUser.id, username: currentUser.username, displayName: currentUser.displayName },
+        { reason: t("biometric_registerPrompt"), cancel: t("cancel") },
+      );
       if (r.ok) {
         setBioBinding(r.value);
         flash("ok", t("biometric_enabled"));
@@ -203,7 +208,7 @@ export default function Settings() {
     if (!binding) return;
     setBioBusy(true);
     try {
-      const r = await bio.verify(binding.userId);
+      const r = await bio.verify(binding.userId, { reason: t("biometric_removePrompt"), cancel: t("cancel") });
       if (!r.ok && r.error !== "none") {
         flash(r.error === "unsupported" ? "warn" : "err", t(r.error === "unsupported" ? "biometric_notSupported" : "biometric_failed"));
         return;
@@ -214,6 +219,25 @@ export default function Settings() {
     } finally {
       setBioBusy(false);
     }
+  };
+
+  // Reference workbook (items / suppliers / customers / barcodes) — real rows,
+  // shared through the OS share sheet on Android or downloaded on the web.
+  const referenceExport = async (share: boolean) => {
+    const [allItems, allParties] = await Promise.all([db.items.toArray(), db.parties.toArray()]);
+    const items = allItems.map((i) => ({ Code: i.code, Name: i.name, Barcode: i.barcode ?? "", Size: i.defaultSize ?? "", Package: i.defaultPackage ?? "", Unit: i.unit }));
+    const suppliers = allParties.filter((p) => p.kind === "supplier").map((p) => ({ Name: p.name, Phone: p.phone ?? "", TaxNo: p.taxNo ?? "", Balance: p.balance }));
+    const customers = allParties.filter((p) => p.kind === "customer").map((p) => ({ Name: p.name, Phone: p.phone ?? "", TaxNo: p.taxNo ?? "", Balance: p.balance }));
+    const barcodes = allItems.filter((i) => i.barcode).map((i) => ({ Barcode: i.barcode, Item: i.name, Code: i.code }));
+    const res = await exportExcel("reference.xlsx", [
+      { name: "Items", rows: items }, { name: "Suppliers", rows: suppliers },
+      { name: "Customers", rows: customers }, { name: "Barcodes", rows: barcodes },
+    ], { title: t("settings_reference") });
+    if (!share) {
+      const key = res.status === "shared" ? "share_ok" : res.status === "saved" ? "share_saved" : res.status === "cancelled" ? "share_cancelled" : res.status === "unavailable" ? "share_unavailable" : "share_failed";
+      flash(res.status === "shared" || res.status === "saved" ? "ok" : res.status === "cancelled" ? "warn" : "err", t(key));
+    }
+    return res;
   };
 
   // Backup: stream table rows collection-by-collection with cursors instead of
@@ -233,8 +257,9 @@ export default function Settings() {
         await table.each((row: unknown) => { rows.push(row); });
         data[name] = rows;
       }
-      downloadJson(`lulua-backup-${new Date().toISOString().slice(0, 10)}.json`, data);
-      flash("ok", t("msg_saved"));
+      const res = await downloadJson(`lulua-backup-${new Date().toISOString().slice(0, 10)}.json`, data);
+      const key = res.status === "shared" ? "share_ok" : res.status === "saved" ? "msg_saved" : res.status === "cancelled" ? "share_cancelled" : res.status === "unavailable" ? "share_unavailable" : "share_failed";
+      flash(res.status === "shared" || res.status === "saved" ? "ok" : res.status === "cancelled" ? "warn" : "err", t(key));
     } catch {
       flash("err", t("msg_error"));
     } finally {
@@ -495,12 +520,14 @@ export default function Settings() {
       {loaded && tab === "reference" && (
         <Card className="animate-enter">
           <div className="flex flex-wrap gap-2">
-            <Btn variant="teal" icon={<IconExcel />} onClick={() => exportExcel("reference.xlsx", [
-              { name: "Items", rows: [] }, { name: "Suppliers", rows: [] }, { name: "Customers", rows: [] },
-            ])}>{t("export")} Excel</Btn>
+            <Btn variant="teal" icon={<IconExcel />} onClick={() => { void referenceExport(false); }}>{t("export")} Excel</Btn>
             <Btn variant="ghost" icon={<IconUpload />} loading={busy === "import"} onClick={() => fileRef.current?.click()}>{t("add")} Excel</Btn>
             <input ref={fileRef} type="file" accept=".xlsx,.xls" className="hidden" onChange={(e) => e.target.files?.[0] && importFile(e.target.files[0])} />
             <Btn variant="ghost" icon={<IconDownload />} loading={busy === "backup"} onClick={backup}>{t("settings_backup")}</Btn>
+            <ShareButton
+              label={t("share")}
+              action={async () => referenceExport(true)}
+            />
           </div>
           <p className="mt-2 text-[11px] text-slate-500">{t("ref_items")} · {t("ref_suppliers")} · {t("ref_customers")} · {t("ref_barcodes")}</p>
         </Card>
@@ -650,7 +677,7 @@ function PerfPanel() {
         setCopied(true);
         setTimeout(() => setCopied(false), 2000);
       } else {
-        downloadJson("perf-report.json", JSON.parse(report));
+        await downloadJson("perf-report.json", JSON.parse(report));
       }
     } catch { /* clipboard denied — ignore */ }
   };
@@ -705,6 +732,12 @@ function PerfPanel() {
         )}
         <div className="mt-3 flex flex-wrap items-center gap-2">
           <Btn variant="teal" size="sm" icon={<IconSave />} onClick={copyReport}>{copied ? t("biometric_ok") : t("perf_copy")}</Btn>
+          <ShareButton
+            size="sm"
+            variant="ghost"
+            label={t("share")}
+            action={() => shareText(perfReport({ ui_load_ms: loadMs, vouchers, inventory_rows: inventory }), { title: t("perf_title"), dialogTitle: t("perf_title") })}
+          />
           <Btn variant="ghost" size="sm" icon={<IconRefresh />} onClick={resetPerf}>{t("perf_reset")}</Btn>
           <span className="text-[11px] text-slate-400">{t("perf_hint")}</span>
         </div>

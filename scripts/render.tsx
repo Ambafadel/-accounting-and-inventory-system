@@ -207,6 +207,148 @@ try {
   console.log("FAIL App boot threw:", e?.message ?? e);
 }
 
+// ---------------------------------------------------------------------------
+// New UI behaviours: multi-select filters, alert fix dialog, share buttons
+// ---------------------------------------------------------------------------
+try {
+  const React2 = React as any;
+  const { I18nProvider: I18n2 } = await import("../src/i18n/index");
+  const { MemoryRouter: MR2 } = await import("react-router-dom");
+  const renderScreen = async (Comp: any) => {
+    const root = createRoot(container);
+    await act(async () => {
+      root.render(
+        React2.createElement(I18n2, { initial: "ar" }, React2.createElement(MR2, null, React2.createElement(Comp))),
+      );
+    });
+    await act(async () => { await new Promise((r) => setTimeout(r, 90)); });
+    return root;
+  };
+
+  // ---- Summary: three multi-select filter fields + share ----
+  const SummaryComp = (await import("../src/screens/Summary")).default;
+  let root2 = await renderScreen(SummaryComp);
+  let text2 = container.textContent ?? "";
+  check("Summary/filters: item + size + package fields present", text2.includes("الصنف") && text2.includes("الحجم") && text2.includes("العبوة") && text2.includes("الفلاتر"), text2.slice(0, 300));
+  const filterButtons = Array.from(container.querySelectorAll('button[aria-haspopup="listbox"]')) as HTMLElement[];
+  check("Summary/filters: three multi-select triggers", filterButtons.length === 3, String(filterButtons.length));
+  check("Summary/filters: trigger shows «الكل» by default", filterButtons.every((b) => (b.textContent ?? "").includes("الكل")), filterButtons.map((b) => b.textContent).join(" | "));
+  // open the item dropdown and tick the first option
+  await act(async () => { filterButtons[0].click(); });
+  await act(async () => { await new Promise((r) => setTimeout(r, 40)); });
+  const options = Array.from(container.querySelectorAll('[role="option"]')) as HTMLElement[];
+  check("Summary/filters: dropdown lists options with checkboxes", options.length > 0, String(options.length));
+  const rowsBefore = (container.textContent ?? "").match(/النتائج بعد الفلترة[^\n]*/);
+  await act(async () => { options[0].click(); });
+  await act(async () => { await new Promise((r) => setTimeout(r, 60)); });
+  text2 = container.textContent ?? "";
+  check("Summary/filters: selecting a value shows the filtered count", text2.includes("النتائج بعد الفلترة"), text2.slice(0, 200));
+  check("Summary/filters: clear-filters button appears", text2.includes("مسح الفلاتر"), "");
+  check("Summary/filters: single selection shows the chosen value label", (container.querySelector('button[aria-haspopup="listbox"]')?.textContent ?? "").includes("جمبري"), container.querySelector('button[aria-haspopup="listbox"]')?.textContent ?? "");
+  // multi-select: pick a second option → «2 محدد»
+  await act(async () => { (container.querySelector('button[aria-haspopup="listbox"]') as HTMLElement).click(); });
+  await act(async () => { await new Promise((r) => setTimeout(r, 30)); });
+  const options2 = Array.from(container.querySelectorAll('[role="option"]')) as HTMLElement[];
+  if (options2.length > 1) {
+    await act(async () => { options2[1].click(); });
+    await act(async () => { await new Promise((r) => setTimeout(r, 50)); });
+    check("Summary/filters: multi-select shows «2 محدد»", (container.querySelector('button[aria-haspopup="listbox"]')?.textContent ?? "").includes("2 محدد"), container.querySelector('button[aria-haspopup="listbox"]')?.textContent ?? "");
+  }
+  // clear filters
+  const clearBtn = Array.from(container.querySelectorAll("button")).find((b) => (b.textContent ?? "").trim() === "مسح الفلاتر") as HTMLElement | undefined;
+  check("Summary/filters: clear button found", !!clearBtn);
+  if (clearBtn) {
+    await act(async () => { clearBtn.click(); });
+    await act(async () => { await new Promise((r) => setTimeout(r, 50)); });
+    const tr = container.querySelector('button[aria-haspopup="listbox"]')?.textContent ?? "";
+    check("Summary/filters: clearing restores «الكل»", tr.includes("الكل") && !tr.includes("محدد"), tr);
+  }
+  check("Summary/share: share button rendered", Array.from(container.querySelectorAll("button")).some((b) => (b.textContent ?? "").includes("مشاركة الملخص")), "");
+  void rowsBefore;
+  await act(async () => { root2.unmount(); });
+
+  // ---- Reports: same three filters + share ----
+  const ReportsComp = (await import("../src/screens/Reports")).default;
+  root2 = await renderScreen(ReportsComp);
+  let repText = container.textContent ?? "";
+  check("Reports/filters: item + size + package fields present", repText.includes("الصنف") && repText.includes("الحجم") && repText.includes("العبوة") && repText.includes("الفلاتر"), repText.slice(0, 300));
+  check("Reports/filters: three multi-select triggers", container.querySelectorAll('button[aria-haspopup="listbox"]').length === 3, String(container.querySelectorAll('button[aria-haspopup="listbox"]').length));
+  check("Reports/filters: detail table shows the item/size/package columns", repText.includes("الصنف") && repText.includes("الكمية (كغ)"), repText.slice(0, 200));
+  check("Reports/share: share report button rendered", Array.from(container.querySelectorAll("button")).some((b) => (b.textContent ?? "").includes("مشاركة التقرير")), "");
+  await act(async () => { root2.unmount(); });
+
+  // ---- Home: alert rows open the correction dialog ----
+  const HomeComp2 = (await import("../src/screens/Home")).default;
+  root2 = await renderScreen(HomeComp2);
+  const alertBtn = Array.from(container.querySelectorAll("li button")).find((b) => (b.getAttribute("title") ?? "") === "معالجة التنبيه") as HTMLElement | undefined;
+  check("Home/alerts: alert rows are actionable (aria title)", !!alertBtn, String(container.querySelectorAll("li button").length));
+  if (alertBtn) {
+    await act(async () => { alertBtn.click(); });
+    await act(async () => { await new Promise((r) => setTimeout(r, 80)); });
+    const modalText = container.textContent ?? "";
+    check("Home/alerts: clicking opens the fix dialog", modalText.includes("معالجة التنبيه") && (modalText.includes("تطبيق التصحيح") || modalText.includes("فتح سند الترحيل")), modalText.slice(-400));
+  }
+  check("Home/share: summary share button rendered", Array.from(container.querySelectorAll("button")).some((b) => (b.textContent ?? "").includes("مشاركة الملخص")), "");
+  await act(async () => { root2.unmount(); });
+
+  // ---- Entry: packing auto-link checkbox ----
+  const EntryComp = (await import("../src/screens/Entry")).default;
+  root2 = await renderScreen(EntryComp);
+  const tabButtons = Array.from(container.querySelectorAll('[role="tab"]')) as HTMLElement[];
+  const packingTab = tabButtons.find((t) => (t.textContent ?? "").includes("سند تغليف"));
+  check("Entry: packing tab exists", !!packingTab);
+  if (packingTab) {
+    await act(async () => { packingTab.click(); });
+    await act(async () => { await new Promise((r) => setTimeout(r, 80)); });
+    const entryText = container.textContent ?? "";
+    check("Entry/packing: auto-link checkbox present", entryText.includes("ربط تلقائي بالاستلامات غير المغلّفة"), entryText.slice(0, 300));
+    const cb = Array.from(container.querySelectorAll('input[type="checkbox"]')).find((c) => (c.closest("label")?.textContent ?? "").includes("ربط تلقائي")) as HTMLInputElement | undefined;
+    check("Entry/packing: checkbox is a real input", !!cb && cb.checked === false, String(cb?.checked));
+    if (cb) {
+      // tick it with a packing line filled in → auto-links appear
+      const selects = Array.from(container.querySelectorAll("select")) as HTMLSelectElement[];
+      // first item select in the lines card (after the header selects)
+      const itemSelect = selects.find((s) => Array.from(s.options).some((o) => (o.textContent ?? "").includes("شعور")));
+      if (itemSelect) {
+        await act(async () => {
+          itemSelect.value = "it-1";
+          itemSelect.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
+        });
+      }
+      const sizeSelect = selects.find((s) => Array.from(s.options).some((o) => (o.textContent ?? "").includes("كبير")));
+      if (sizeSelect) {
+        await act(async () => {
+          sizeSelect.value = "كبير";
+          sizeSelect.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
+        });
+      }
+      const pkgSelect = selects.find((s) => Array.from(s.options).some((o) => (o.textContent ?? "").includes("صندوق")));
+      if (pkgSelect) {
+        await act(async () => {
+          pkgSelect.value = "صندوق";
+          pkgSelect.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
+        });
+      }
+      const qtyInput = Array.from(container.querySelectorAll('input[type="number"]')).find((i) => (i as HTMLInputElement).value === "0") as HTMLInputElement | undefined;
+      if (qtyInput) {
+        const setVal = Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, "value")!.set!;
+        await act(async () => {
+          setVal.call(qtyInput, "10");
+          qtyInput.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+        });
+      }
+      await act(async () => { cb.click(); });
+      await act(async () => { await new Promise((r) => setTimeout(r, 300)); });
+      const afterTick = container.textContent ?? "";
+      check("Entry/packing: ticking the checkbox auto-links unpacked receipts", /تم ربط \d+ سطر استلام/.test(afterTick) || afterTick.includes("مطابقة"), afterTick.slice(0, 400));
+    }
+  }
+  await act(async () => { root2.unmount(); });
+} catch (e: any) {
+  failures++;
+  console.log("FAIL new-ui block threw:", e?.message ?? e);
+}
+
 check("no runtime console errors", errors.length === 0, errors.slice(0, 5).join(" | "));
 
 console.log(failures === 0 ? "\nALL RENDER TESTS PASSED" : `\n${failures} RENDER FAILURE(S)`);

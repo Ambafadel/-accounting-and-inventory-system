@@ -7,11 +7,18 @@ import { applyReceipt, applyPacking, applyDisbursement } from "../src/domain/bal
 import { verifyPin } from "../src/domain/security";
 import { pendingCount, processOutbox, syncConfig, syncCycle, applyRemoteChanges, pullRemote, outboxSummary, enqueue } from "../src/domain/sync";
 import { useData, refreshFacility, setFacility } from "../src/store/data";
+import { rebuildDerived } from "../src/domain/derived";
 import { logoTileText, processLogoFile } from "../src/lib/logo";
 import * as bio from "../src/lib/biometric";
 import { canScan, getDetector, isNativeScanAvailable } from "../src/lib/barcode";
 import { perfReport, rateLcp, rateCls, rateInp, initPerf, resetPerf } from "../src/lib/perf";
 import { closePeriod, reopenPeriod, canModifyVoucher } from "../src/domain/closure";
+import { emptyFilter, filterInventory, filterVouchers, rowMatches, distinctValues, toggleValue, filterValueCount, isFilterActive } from "../src/domain/filters";
+import { allocateUnpacked, autoLinkDraws, computeAutoLinks, loadUnpackedReceiptLines, receiptLineKey } from "../src/domain/packingAuto";
+import { parseAlertId, applyAlertFix, loadAlertContext } from "../src/domain/alertActions";
+import { toBase64, parseDataUrl, mimeFor } from "../src/lib/share";
+import { notify, useToast } from "../src/lib/toast";
+import { exportExcel, exportPdf, downloadJson, workbookBytes, pdfBytes } from "../src/lib/export";
 import { uid, todayISO } from "../src/lib/format";
 import type { Voucher, VoucherLine } from "../src/types";
 
@@ -20,6 +27,13 @@ const check = (name: string, cond: boolean, extra = "") => {
   if (cond) console.log("PASS", name);
   else { failures++; console.log("FAIL", name, extra); }
 };
+
+function db_home_location(): string { return "قاعة أ"; }
+function recalc_negative_row(): string {
+  // the seeded raw row of LOT-100 (it-1 / كبير / صندوق / wh-1 / قاعة أ) — used
+  // for the negative-stock alert fix test.
+  return inventoryKey({ itemId: "it-1", size: "كبير", packageType: "صندوق", warehouseId: "wh-1", location: "قاعة أ", batchNo: "LOT-100", stage: "raw" });
+}
 
 async function main() {
   if (!globalThis.crypto?.subtle) {
@@ -293,6 +307,217 @@ async function main() {
   const rep = JSON.parse(perfReport({ rows: 1 }));
   check("perf: report is valid JSON", rep && "lcp_ms" in rep && rep.rows === 1, String(perfReport()).slice(0, 80));
   check("perf: ratings thresholds", rateLcp(1000) === "good" && rateLcp(3000) === "warn" && rateLcp(9000) === "bad" && rateCls(0.5) === "bad" && rateInp(250) === "warn", "");
+
+  // ---------------------------------------------------------------------
+  // Multi-select filters (Summary + Reports): item / size / package
+  // ---------------------------------------------------------------------
+  const invAll = await db.inventory.toArray();
+  const fEmpty = emptyFilter();
+  check("filters: empty filter matches everything", filterInventory(invAll, fEmpty).length === invAll.length && !isFilterActive(fEmpty));
+  const fItem = { items: ["it-1"], sizes: [], packages: [] };
+  const onlyIt1 = filterInventory(invAll, fItem);
+  check("filters: item filter keeps only that item", onlyIt1.length > 0 && onlyIt1.every((r) => r.itemId === "it-1"), JSON.stringify(onlyIt1.map((r) => r.itemId)));
+  const fMultiItem = { items: ["it-1", "it-3"], sizes: [], packages: [] };
+  check("filters: multi-select inside a field is OR", filterInventory(invAll, fMultiItem).length === invAll.filter((r) => r.itemId === "it-1" || r.itemId === "it-3").length);
+  const fSize = { items: [], sizes: ["متوسط"], packages: [] };
+  const onlyMid = filterInventory(invAll, fSize);
+  check("filters: size filter", onlyMid.length > 0 && onlyMid.every((r) => r.size === "متوسط"), JSON.stringify(onlyMid.map((r) => r.size)));
+  const fPkg = { items: [], sizes: [], packages: ["صندوق", "كارتون"] };
+  check("filters: package multi-select", filterInventory(invAll, fPkg).every((r) => r.packageType === "صندوق" || r.packageType === "كارتون"));
+  const fAnd = { items: ["it-1"], sizes: ["كبير"], packages: ["صندوق"] };
+  check("filters: fields are AND-ed", filterInventory(invAll, fAnd).every((r) => r.itemId === "it-1" && r.size === "كبير" && r.packageType === "صندوق") && filterInventory(invAll, fAnd).length > 0);
+  check("filters: AND with impossible combo is empty", filterInventory(invAll, { items: ["it-1"], sizes: ["صغير"], packages: [] }).length === 0);
+  check("filters: rowMatches handles missing fields", rowMatches({ items: ["x"], sizes: [], packages: [] }, { itemId: "x" }) && !rowMatches({ items: [], sizes: ["L"], packages: [] }, { itemId: "x" }));
+  check("filters: value count + active", filterValueCount(fAnd) === 3 && isFilterActive(fAnd));
+  check("filters: distinctValues + toggle", distinctValues(invAll, (r) => r.packageType).length >= 2 && toggleValue(["a"], "b").join() === "a,b" && toggleValue(["a", "b"], "a").join() === "b");
+
+  const allVouchers = await db.vouchers.toArray();
+  const allLines2 = await db.voucherLines.toArray();
+  const lbv: Record<string, VoucherLine[]> = {};
+  const qbv: Record<string, number> = {};
+  for (const l of allLines2) { (lbv[l.voucherId] ??= []).push(l); qbv[l.voucherId] = (qbv[l.voucherId] ?? 0) + l.qty; }
+  const noFilter = filterVouchers(allVouchers, lbv, qbv, fEmpty);
+  check("filters(vouchers): no filter keeps all + qty", noFilter.vouchers.length === allVouchers.length && noFilter.excludedQty === 0 && noFilter.qtyByVoucher[rcv.id] === qbv[rcv.id]);
+  const reportFilter = filterVouchers(allVouchers, lbv, qbv, { items: ["it-1"], sizes: [], packages: [] });
+  check("filters(vouchers): voucher kept when a line matches", reportFilter.vouchers.some((v) => v.id === rcv.id));
+  check("filters(vouchers): qty reflects matching lines only", Math.abs((reportFilter.qtyByVoucher[rcv.id] ?? 0) - 500) < 1e-6, String(reportFilter.qtyByVoucher[rcv.id]));
+  check("filters(vouchers): excluded qty counted", reportFilter.excludedQty > 0, String(reportFilter.excludedQty));
+  const reportNone = filterVouchers(allVouchers, lbv, qbv, { items: ["does-not-exist"], sizes: [], packages: [] });
+  check("filters(vouchers): non-matching filter drops vouchers", reportNone.vouchers.length === 0 && reportNone.excludedQty > 0);
+
+  // ---------------------------------------------------------------------
+  // Packing auto-link of un-packed / partly packed receipts BY KEY
+  // ---------------------------------------------------------------------
+  const unpackedRows = await loadUnpackedReceiptLines();
+  check("autolink: seed unpacked lines detected", unpackedRows.length >= 1, String(unpackedRows.length));
+  const r1Rem = unpackedRows.find((u) => u.line.id === "vl-r1");
+  // Receipt RCV-0001 received 500 of it-1/LOT-100; PCK-0001 packed 300 and the
+  // earlier smoke packing took 1 kg → 199 left (partly packed, remainder > 0).
+  const r1Baseline = r1Rem!.remaining;
+  check("autolink: partly packed receipt keeps remainder", !!r1Rem && Math.abs(r1Baseline - 199) < 1e-6 && r1Baseline < r1Rem!.received, JSON.stringify(r1Rem && { rem: r1Rem.remaining, rcv: r1Rem.received }));
+  const r2Rem = unpackedRows.find((u) => u.line.id === "vl-r2");
+  check("autolink: fully un-packed receipt keeps full qty", !!r2Rem && Math.abs(r2Rem!.remaining - 200) < 1e-6, JSON.stringify(r2Rem && { rem: r2Rem.remaining }));
+  check("autolink: key is the raw inventory key", !!r2Rem && r2Rem!.key.split("\u0000").length === 7 && r2Rem!.key.endsWith("raw"), r2Rem?.key?.split("\u0000").join("|"));
+  const keyOfR1 = receiptLineKey((await db.vouchers.get("v-r1"))!, (await db.voucherLines.get("vl-r1"))!);
+  check("autolink: receiptLineKey matches stored inventory key", (await db.inventory.get(keyOfR1))?.itemId === "it-1", keyOfR1.split("\u0000").join("|"));
+
+  const linkRes = autoLinkDraws(unpackedRows, [{ itemId: "it-1", size: "كبير", packageType: "صندوق", qty: 100 }], { warehouseId: "wh-1" });
+  check("autolink: draws from the unpacked remainder by key", linkRes.draws.length === 1 && linkRes.draws[0].receiptLineId === "vl-r1" && Math.abs(linkRes.draws[0].qty - 100) < 1e-6, JSON.stringify(linkRes));
+  check("autolink: draw carries the key", linkRes.draws[0].key === keyOfR1);
+  const tooMuch = autoLinkDraws(unpackedRows, [{ itemId: "it-1", size: "كبير", packageType: "صندوق", qty: 500 }], { warehouseId: "wh-1" });
+  check("autolink: caps at available remainder and reports uncovered", Math.abs(tooMuch.draws.reduce((s, d) => s + d.qty, 0) - r1Baseline) < 1e-6 && Math.abs(tooMuch.uncovered - (500 - r1Baseline)) < 1e-6, JSON.stringify({ got: tooMuch.draws.reduce((s, d) => s + d.qty, 0), uncovered: tooMuch.uncovered }));
+  const wrongWh = autoLinkDraws(unpackedRows, [{ itemId: "it-1", size: "كبير", packageType: "صندوق", qty: 50 }], { warehouseId: "wh-2" });
+  check("autolink: warehouse-scoped (no cross-warehouse draw)", wrongWh.draws.length === 0 && wrongWh.uncovered === 50, JSON.stringify(wrongWh));
+  const wrongPkg = autoLinkDraws(unpackedRows, [{ itemId: "it-1", size: "كبير", packageType: "كيس", qty: 50 }], { warehouseId: "wh-1" });
+  check("autolink: size/package must match the key", wrongPkg.draws.length === 0, JSON.stringify(wrongPkg));
+  const both = autoLinkDraws(unpackedRows, [
+    { itemId: "it-1", size: "كبير", packageType: "صندوق", qty: 50 },
+    { itemId: "it-3", size: "متوسط", packageType: "كارتون", qty: 80 },
+  ], { warehouseId: "wh-1" });
+  check("autolink: multiple packing lines resolved", both.draws.length === 2 && both.uncovered === 0, JSON.stringify(both.draws));
+  // FIFO across two receipts sharing the key
+  const mkRcv = (id: string, createdAt: number, qty: number): { v: Voucher; l: VoucherLine } => ({
+    v: { id, type: "receipt", number: id, date: "2026-01-01", status: "posted", warehouseId: "wh-1", location: "L", batchNo: "B1", createdBy: "u-admin", createdAt, updatedAt: createdAt },
+    l: { id: `line-${id}`, voucherId: id, itemId: "it-9", size: "S", packageType: "P", qty, batchNo: "B1" },
+  });
+  const a = mkRcv("r-old", 1000, 30);
+  const b2 = mkRcv("r-new", 2000, 40);
+  const sharedKey = receiptLineKey(a.v, a.l);
+  const alloc = allocateUnpacked([b2.v, a.v], [b2.l, a.l], [{ key: sharedKey, qty: 50, stage: "raw" }]);
+  const allocOld = alloc.find((u) => u.line.id === a.l.id)!;
+  const allocNew = alloc.find((u) => u.line.id === b2.l.id)!;
+  check("autolink: FIFO across receipts sharing a key", allocOld.remaining === 30 && allocNew.remaining === 20, JSON.stringify({ old: allocOld.remaining, new: allocNew.remaining }));
+  const capped = autoLinkDraws(
+    Array.from({ length: 7 }, (_, i) => ({
+      voucher: { ...a.v, id: `rv-${i}`, createdAt: 1000 + i } as Voucher,
+      line: { ...a.l, id: `ln-${i}`, voucherId: `rv-${i}`, qty: 10 } as VoucherLine,
+      key: sharedKey, received: 10, remaining: 10, packedRatio: 0, warehouseId: "wh-1", location: "L", batchNo: "B1",
+    })),
+    [{ itemId: "it-9", size: "S", packageType: "P", qty: 100 }],
+    { warehouseId: "wh-1", maxLinks: 5 },
+  );
+  check("autolink: honours the 5-link cap", capped.draws.length === 5 && capped.capped && Math.abs(capped.draws.reduce((s, d) => s + d.qty, 0) - 50) < 1e-6, JSON.stringify({ n: capped.draws.length, capped: capped.capped }));
+  // DB-backed helper used by the packing screen
+  const dbAuto = await computeAutoLinks({ lines: [{ itemId: "it-3", size: "متوسط", packageType: "كارتون", qty: 50 }], warehouseId: "wh-1" });
+  check("autolink: computeAutoLinks reads the DB", dbAuto.draws.length === 1 && dbAuto.draws[0].receiptVoucherId === "v-r1", JSON.stringify(dbAuto.draws));
+  // End-to-end: applying a packing with the auto links consumes the raw remainder
+  const invBeforeAuto = (await db.inventory.get(keyOfR1))!.qty;
+  const autoPv: Voucher = { id: uid("v-pck-auto-"), number: "PCK-AUTO", type: "packing", status: "posted", date: todayISO(), warehouseId: "wh-1", location: db_home_location(), outBatchNo: "OUT-AUTO", createdBy: "u-admin", createdAt: Date.now(), updatedAt: Date.now() };
+  const autoPlines: VoucherLine[] = [{ id: uid("vl-"), voucherId: autoPv.id, itemId: "it-1", size: "كبير", packageType: "صندوق", qty: 40, batchNo: "OUT-AUTO" }];
+  await db.vouchers.put(autoPv);
+  await db.voucherLines.bulkPut(autoPlines);
+  const autoDraws = await computeAutoLinks({ lines: [{ itemId: "it-1", size: "كبير", packageType: "صندوق", qty: 40 }], warehouseId: "wh-1" });
+  await db.packingLinks.bulkPut(autoDraws.draws.map((d, i) => ({ id: `lk-auto-${i}`, packingVoucherId: autoPv.id, receiptVoucherId: d.receiptVoucherId, receiptLineId: d.receiptLineId, qty: d.qty, key: d.key })));
+  await applyPacking(autoPv, autoPlines, autoDraws.draws);
+  const invAfterAuto = (await db.inventory.get(keyOfR1))!.qty;
+  check("autolink: packed qty is consumed from the receipt key", Math.abs(invBeforeAuto - invAfterAuto - 40) < 1e-6, `${invBeforeAuto} → ${invAfterAuto}`);
+  check("autolink: packed output booked", (await db.inventory.toArray()).some((r) => r.batchNo === "OUT-AUTO" && r.stage === "packed" && Math.abs(r.qty - 40) < 1e-6));
+  const afterAuto = await loadUnpackedReceiptLines();
+  const r1After = afterAuto.find((u) => u.line.id === "vl-r1");
+  check("autolink: remainder shrinks after packing", !!r1After && Math.abs(r1After.remaining - (r1Baseline - 40)) < 1e-6, JSON.stringify(r1After && r1After.remaining));
+
+  // ---------------------------------------------------------------------
+  // Alert corrections (opening an alert to fix it)
+  // ---------------------------------------------------------------------
+  const alertList2 = await db.alerts.toArray();
+  const negAlert = alertList2.find((x) => x.kind === "negative");
+  const expAlert = alertList2.find((x) => x.kind === "expired");
+  const expNearAlert = alertList2.find((x) => x.kind === "expiry_near");
+  check("alertFix: id parsing", parseAlertId("al-neg-A\u0000B")!.inventoryKey === "A\u0000B" && parseAlertId("al-exp-bt-1")!.batchId === "bt-1" && parseAlertId("al-unp-v-1")!.voucherId === "v-1" && parseAlertId("al-expn-x")!.kind === "expiry_near" && parseAlertId("al-tmp-y")!.kind === "temperature");
+  check("alertFix: invalid ids ignored", parseAlertId("weird") === null || parseAlertId("weird")!.kind === undefined);
+  check("alertFix: expired alert target loads", !!expAlert && (await loadAlertContext(expAlert!)).batches.length > 0, expAlert?.id);
+  check("alertFix: expiry_near target loads", !!expNearAlert && (await loadAlertContext(expNearAlert!)).batches.length > 0, expNearAlert?.id);
+  // 1) fix the expiry → alert clears
+  const fixedDate = new Date(Date.now() + 365 * 86400000).toISOString().slice(0, 10);
+  const expFix = await applyAlertFix(expAlert!, { expiryDate: fixedDate }, "u-admin");
+  check("alertFix: expiry date corrected, alert cleared", expFix.ok && expFix.remaining === false, JSON.stringify(expFix));
+  check("alertFix: expired alert gone after rebuild", !(await db.alerts.get(expAlert!.id)));
+  const nearFix = await applyAlertFix(expNearAlert!, { expiryDate: fixedDate }, "u-admin");
+  check("alertFix: expiry_near cleared too", nearFix.ok && nearFix.remaining === false && !(await db.alerts.get(expNearAlert!.id)), JSON.stringify(nearFix));
+  // 2) invalid dates rejected
+  const badDate = await applyAlertFix((await db.alerts.toArray()).find((x) => x.kind === "expired") ?? { ...expAlert!, id: "al-exp-nope" }, { expiryDate: "99/99/9999" }, "u-admin");
+  check("alertFix: bad date rejected", badDate.ok === false && (badDate.reason === "invalid" || badDate.reason === "target"), JSON.stringify(badDate));
+  // 3) temperature: the freezer alarm fires for stock sitting in the cold-room
+  // warehouse (wh-2) above -18°. Move the packed OUT-200 row into wh-2 (keys
+  // encode the warehouse), rebuild → the alert must appear, then fix it.
+  const packedRowBefore = (await db.inventory.toArray()).find((r) => r.batchNo === "OUT-200" && r.stage === "packed")!;
+  const coldKey = inventoryKey({ ...packedRowBefore, warehouseId: "wh-2", location: "غرفة -18°", stage: "packed" });
+  await db.inventory.delete(packedRowBefore.key);
+  await db.inventory.put({ ...packedRowBefore, key: coldKey, warehouseId: "wh-2", location: "غرفة -18°", qualityStatus: "passed" });
+  // Seed the shared (item, batch) metadata with a warm reading (-12 > -18).
+  const coldMetaBase = (await db.batches.toArray()).find((x) => x.itemId === "it-1" && x.batchNo === "OUT-200")!;
+  await db.batches.put({ ...coldMetaBase, temperature: -12 });
+  await rebuildDerived();
+  const tmpAlert = (await db.alerts.toArray()).find((x) => x.kind === "temperature");
+  check("alertFix: temperature alert raised for a warm freezer", !!tmpAlert && tmpAlert!.id === `al-tmp-bt-it-1-OUT-200-packed-wh-2`, JSON.stringify(tmpAlert?.id));
+  const tmpFix = await applyAlertFix(tmpAlert!, { temperature: -20 }, "u-admin");
+  check("alertFix: temperature corrected, alert cleared", tmpFix.ok && tmpFix.remaining === false && !(await db.alerts.get(tmpAlert!.id)), JSON.stringify(tmpFix));
+  check("alertFix: temperature persisted on every sibling batch row", (await db.batches.filter((x) => x.itemId === "it-1" && x.batchNo === "OUT-200").toArray()).every((x) => x.temperature === -20));
+  const tmpBad = await applyAlertFix({ ...tmpAlert!, id: `al-tmp-bt-it-1-OUT-200-packed-wh-2` }, { temperature: Number("abc") }, "u-admin");
+  check("alertFix: non-numeric temperature rejected", tmpBad.ok === false && (tmpBad.reason === "invalid" || tmpBad.reason === "target"), JSON.stringify(tmpBad));
+  // move the packed row back to its original warehouse for the remaining checks
+  await db.inventory.delete(coldKey);
+  await db.inventory.put(packedRowBefore);
+  await rebuildDerived();
+  // 4) reserved hold → release
+  const resKey = inventoryKey({ itemId: "it-3", size: "متوسط", packageType: "كارتون", warehouseId: "wh-1", location: "قاعة أ", batchNo: "LOT-101", stage: "raw" });
+  const resRow = await db.inventory.get(resKey);
+  check("alertFix: reserved target row exists", !!resRow, resKey.split("\u0000").join("|"));
+  if (resRow) {
+    await db.inventory.put({ ...resRow!, qualityStatus: "reserved" });
+    await rebuildDerived();
+    const resAlert = (await db.alerts.toArray()).find((x) => x.kind === "reserved");
+    check("alertFix: reserved alert raised", !!resAlert, JSON.stringify(resAlert?.id));
+    const resFix = await applyAlertFix(resAlert!, {}, "u-admin");
+    check("alertFix: reservation released, alert cleared", resFix.ok && resFix.remaining === false && !(await db.alerts.get(resAlert!.id)), JSON.stringify(resFix));
+    check("alertFix: quality set back to passed", (await db.inventory.get(resKey))!.qualityStatus === "passed");
+  }
+  // 5) negative stock → set the correct qty (writes a count movement)
+  const negKey = recalc_negative_row();
+  const negRow = await db.inventory.get(negKey);
+  check("alertFix: negative target row exists", !!negRow, negKey.split("\u0000").join("|"));
+  if (negRow) {
+    await db.inventory.put({ ...negRow!, qty: -5 });
+    await rebuildDerived();
+    const neg = (await db.alerts.toArray()).find((x) => x.kind === "negative");
+    check("alertFix: negative alert raised", !!neg && neg!.id === `al-neg-${negKey}`, JSON.stringify(neg?.id));
+    const negFixed = await applyAlertFix(neg!, { qty: 12 }, "u-admin");
+    check("alertFix: negative qty corrected, alert cleared", negFixed.ok && negFixed.remaining === false && !(await db.alerts.get(neg!.id)), JSON.stringify(negFixed));
+    check("alertFix: inventory row updated", (await db.inventory.get(negKey))!.qty === 12, String((await db.inventory.get(negKey))?.qty));
+    check("alertFix: count adjustment movement written", (await db.movements.toArray()).some((m) => m.voucherId === "ALERT" && m.delta === 17 && m.balanceAfter === 12));
+    check("alertFix: audit entry written", (await db.audit.toArray()).some((a) => a.action === "fix_alert" && a.entity === "inventory"));
+    const negBad = await applyAlertFix({ ...neg!, id: `al-neg-${negKey}` }, { qty: -1 }, "u-admin");
+    check("alertFix: negative target rejected", negBad.ok === false && negBad.reason === "invalid", JSON.stringify(negBad));
+  }
+  // 6) unposted draft → not auto-fixable (navigates to Entry instead)
+  const unpostedFix = await applyAlertFix({ id: "al-unp-v-1", kind: "unposted", severity: "warning", title: "t", at: Date.now() }, {}, "u-admin");
+  check("alertFix: drafts are not auto-fixable", unpostedFix.ok === false && unpostedFix.reason === "not_fixable", JSON.stringify(unpostedFix));
+
+  // ---------------------------------------------------------------------
+  // Share / export helpers (web fallback path in Node, no DOM needed)
+  // ---------------------------------------------------------------------
+  check("share: base64 roundtrip", toBase64(new TextEncoder().encode("hello")) === "aGVsbG8=", toBase64(new TextEncoder().encode("hello")));
+  const parsedData = parseDataUrl("data:text/plain;base64,aGVsbG8=");
+  check("share: data url parsed", parsedData?.base64 === "aGVsbG8=" && parsedData?.mime === "text/plain");
+  check("share: data url non-base64 parsed", parseDataUrl("data:text/plain,hello")?.base64 === "aGVsbG8=");
+  check("share: bad data url → null", parseDataUrl("not a data url") === null);
+  check("share: mime types", mimeFor("a.xlsx").includes("spreadsheetml") && mimeFor("a.pdf") === "application/pdf" && mimeFor("a.json") === "application/json" && mimeFor("a.bin") === "application/octet-stream");
+  // Excel/PDF exports must resolve (never throw) outside the browser
+  const xlRes = await exportExcel("smoke.xlsx", [{ name: "S", rows: [{ A: 1, B: "x" }] }]);
+  check("share: exportExcel resolves with a status", ["shared", "saved", "cancelled", "failed", "unavailable"].includes(xlRes.status), JSON.stringify(xlRes));
+  const pdfRes = await exportPdf("smoke.pdf", "Title", ["A"], [["1"]]);
+  check("share: exportPdf resolves with a status", ["shared", "saved", "cancelled", "failed", "unavailable"].includes(pdfRes.status), JSON.stringify(pdfRes));
+  const jsonRes = await downloadJson("smoke.json", { a: 1 });
+  check("share: downloadJson resolves with a status", ["shared", "saved", "cancelled", "failed", "unavailable"].includes(jsonRes.status), JSON.stringify(jsonRes));
+  check("share: workbook bytes are a real zip", workbookBytes([{ name: "S", rows: [{ A: 1 }] }]).byteLength > 100);
+  const pdfBytesRes = pdfBytes("T", ["A"], [["1"]]);
+  check("share: pdf bytes start with %PDF", new TextDecoder().decode(pdfBytesRes.slice(0, 4)) === "%PDF", new TextDecoder().decode(pdfBytesRes.slice(0, 4)));
+
+  // App-wide toast bus
+  notify("smoke toast", "ok");
+  check("toast: notify sets the message", useToast.getState().message?.text === "smoke toast" && useToast.getState().message?.tone === "ok");
+  useToast.getState().hide();
+  check("toast: hide clears it", useToast.getState().message === null);
 
   console.log(failures === 0 ? "\nALL SMOKE TESTS PASSED" : `\n${failures} FAILURE(S)`);
   process.exit(failures === 0 ? 0 : 1);

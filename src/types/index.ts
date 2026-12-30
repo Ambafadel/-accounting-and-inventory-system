@@ -142,6 +142,8 @@ export interface PackingReceiptLink {
   receiptVoucherId: string;
   receiptLineId?: string;
   qty: number; // kg drawn from this receipt (FIFO)
+  /** Raw inventory key of the source receipt line (الربط عن طريق المفتاح). */
+  key?: string;
 }
 
 export interface InventoryBalance {
