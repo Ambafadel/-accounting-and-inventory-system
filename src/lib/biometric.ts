@@ -1,19 +1,25 @@
-// Device-biometric quick unlock (WebAuthn platform authenticator).
+// Quick unlock with the device's screen lock.
 //
-// What this does — and does not — do:
-//  * A *platform* authenticator (Android fingerprint/face, Windows Hello,
-//    Touch ID) is registered once per user with `navigator.credentials.create`.
-//  * Unlocking calls `navigator.credentials.get`; the browser performs the
-//    biometric check and returns an assertion. Only when the assertion
-//    verifies (same credential id, same challenge, same origin, userPresent)
-//    does the app release the session. PIN stays the fallback (and is what
-//    signs the user in on a brand-new device).
-//  * There is no server component: this is a local presence check layered on
-//    top of the offline app. The PIN hash is *not* stored in the browser; the
-//    biometric lock guards the already-signed-in session of this profile.
+// Two back-ends, chosen at runtime — this is what makes the feature work on
+// real Android phones:
 //
-// Graceful in jsdom / old WebViews: `supported()` returns false and every
-// other call resolves to a typed error instead of throwing.
+//  1. NATIVE (the packaged Capacitor app): `@aparajita/capacitor-biometric-auth`
+//     shows the OS biometric prompt (fingerprint / face / iris) using
+//     androidx.biometric, with the device PIN/pattern as fallback. This does
+//     *not* depend on WebAuthn, which is unavailable on Capacitor webviews
+//     (non-HTTPS origin `https://localhost` served by WebViewAssetLoader has
+//     no `.well-known/assetlinks.json`, so chrome's WebAuthn refuses to run).
+//  2. WEB (a browser / installed PWA on https): WebAuthn platform authenticator
+//     (`navigator.credentials.create/get`).
+//
+// Both are a local *presence* check layered on the already-signed-in profile;
+// the PIN remains the fallback that signs a user in on a brand-new device.
+// A single binding record (per user) is stored in localStorage:
+//   { userId, username, displayName, kind: "native" | "webauthn", credentialId?, createdAt }
+// so "enabled" is shared by both back-ends and survives reinstall-free upgrades.
+
+import { Capacitor } from "@capacitor/core";
+import type { BiometryError } from "@aparajita/capacitor-biometric-auth";
 
 const STORAGE_KEY = "lulua_biometric";
 
@@ -21,7 +27,10 @@ export interface BiometricBinding {
   userId: string;
   username: string;
   displayName: string;
-  credentialId: string; // base64url
+  /** Which back-end verified the enrolment. */
+  kind: "native" | "webauthn";
+  /** WebAuthn credential id (base64url) — absent for native bindings. */
+  credentialId?: string;
   createdAt: number;
 }
 
@@ -55,7 +64,89 @@ function randomBytes(n: number): Uint8Array {
   return a;
 }
 
-export function supported(): boolean {
+/** True inside the packaged Android/iOS app. */
+export function isNative(): boolean {
+  try { return Capacitor.isNativePlatform(); } catch { return false; }
+}
+
+// ---- native (Capacitor) ---------------------------------------------------
+
+interface NativeBiometry {
+  available: boolean;
+  type: number; // BiometryType
+}
+
+/** Lazily import the native plugin (and pull it out of the boot chunk). */
+async function nativeAuth() {
+  const m = await import("@aparajita/capacitor-biometric-auth");
+  return m.BiometricAuth;
+}
+
+/** Ask the OS whether biometrics (or device credential) are enrolled. */
+async function nativeCheck(): Promise<NativeBiometry> {
+  try {
+    const BiometricAuth = await nativeAuth();
+    const res = await BiometricAuth.checkBiometry();
+    // `isAvailable` covers face/fingerprint/iris; `deviceIsSecure` allows the
+    // device PIN/pattern/password prompt as fallback.
+    const available = !!(res?.isAvailable || res?.deviceIsSecure);
+    return { available, type: Number(res?.biometryType ?? 0) };
+  } catch {
+    return { available: false, type: 0 };
+  }
+}
+
+// While the OS prompt (AuthActivity) is on screen the app is "in background";
+// the resume handler in the shell uses these flags to avoid re-locking right
+// after a successful authentication.
+let promptActive = false;
+let promptEndedAt = 0;
+
+/** True while the native biometric prompt is showing. */
+export function isPromptActive(): boolean { return promptActive; }
+
+/** Milliseconds since the last native prompt finished (Infinity if never). */
+export function sincePromptEnded(): number {
+  return promptEndedAt ? Date.now() - promptEndedAt : Infinity;
+}
+
+async function nativePrompt(reason: string, cancelTitle: string): Promise<BiometricResult<null>> {
+  const status = await nativeCheck();
+  if (!status.available) return { ok: false, error: "unsupported" };
+  promptActive = true;
+  try {
+    const BiometricAuth = await nativeAuth();
+    await BiometricAuth.authenticate({
+      reason,
+      cancelTitle,
+      allowDeviceCredential: true,
+      iosFallbackTitle: cancelTitle,
+      androidTitle: reason,
+      androidSubtitle: "",
+      androidConfirmationRequired: false,
+      // weak = present any enrolled biometry (fingerprint/face); the device
+      // credential fallback is handled by allowDeviceCredential.
+      androidBiometryStrength: 0,
+    });
+    return { ok: true, value: null };
+  } catch (e) {
+    const code = (e as BiometryError | undefined)?.code ?? "";
+    if (code === "userCancel" || code === "systemCancel" || code === "appCancel" || code === "userFallback") {
+      return { ok: false, error: "cancelled" };
+    }
+    if (code === "biometryNotAvailable" || code === "biometryNotEnrolled" || code === "noDeviceCredential" || code === "passcodeNotSet") {
+      return { ok: false, error: "unsupported" };
+    }
+    return { ok: false, error: "failed" };
+  } finally {
+    promptActive = false;
+    promptEndedAt = Date.now();
+  }
+}
+
+// ---- web (WebAuthn) -------------------------------------------------------
+
+function webCryptoSupported(): boolean {
   try {
     return (
       typeof window !== "undefined" &&
@@ -68,9 +159,8 @@ export function supported(): boolean {
   }
 }
 
-/** Whether the device actually has a platform authenticator (fingerprint/face/Hello). */
-export async function available(): Promise<boolean> {
-  if (!supported()) return false;
+async function webAvailable(): Promise<boolean> {
+  if (!webCryptoSupported()) return false;
   try {
     const PKC = window.PublicKeyCredential as typeof PublicKeyCredential & {
       isUserVerifyingPlatformAuthenticatorAvailable?: () => Promise<boolean>;
@@ -82,12 +172,42 @@ export async function available(): Promise<boolean> {
   }
 }
 
+function rpId(): string | undefined {
+  try {
+    const host = window.location.hostname;
+    if (!host || host === "localhost" || /^\d+\.\d+\.\d+\.\d+$/.test(host) || host.includes(":")) return undefined;
+    return host;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Legacy name kept for the tests and for web-only callers. */
+export function supported(): boolean {
+  return webCryptoSupported();
+}
+
+/**
+ * Whether any quick-unlock back-end can be used right now.
+ * `available` is async because both the OS biometry check and the WebAuthn
+ * platform-authenticator probe are async.
+ */
+export async function available(): Promise<boolean> {
+  if (isNative()) return (await nativeCheck()).available;
+  return webAvailable();
+}
+
 export function loadBinding(): BiometricBinding | null {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (!raw) return null;
     const b = JSON.parse(raw) as BiometricBinding;
-    if (!b || !b.credentialId || !b.userId) return null;
+    if (!b || !b.userId) return null;
+    // Legacy records (written before the native back-end existed) have no
+    // `kind`: they were WebAuthn enrolments and always carry a credential id.
+    if (!b.kind) b.kind = b.credentialId ? "webauthn" : "native";
+    // WebAuthn bindings must carry a credential id; native ones do not.
+    if (b.kind !== "native" && !b.credentialId) return null;
     return b;
   } catch {
     return null;
@@ -102,28 +222,40 @@ function saveBinding(b: BiometricBinding): void {
   try { localStorage.setItem(STORAGE_KEY, JSON.stringify(b)); } catch { /* storage unavailable */ }
 }
 
-function rpId(): string | undefined {
-  // `localhost` and IP hosts reject an explicit rp.id — leave it to the browser.
-  try {
-    const host = window.location.hostname;
-    if (!host || host === "localhost" || /^\d+\.\d+\.\d+\.\d+$/.test(host) || host.includes(":")) return undefined;
-    return host;
-  } catch {
-    return undefined;
-  }
-}
-
-function classify(err: unknown): BiometricError {
+function classifyWebError(err: unknown): BiometricError {
   const name = (err as { name?: string } | null)?.name ?? "";
   if (name === "NotAllowedError" || name === "AbortError") return "cancelled";
-  if (name === "InvalidStateError") return "failed";
   if (name === "SecurityError" || name === "NotSupportedError") return "unsupported";
   return "failed";
 }
 
-/** Register this device's biometric unlock for a signed-in user. */
-export async function register(user: { id: string; username: string; displayName: string }): Promise<BiometricResult> {
-  if (!(await available())) return { ok: false, error: "unsupported" };
+// ---- public API -----------------------------------------------------------
+
+export interface PromptTexts {
+  reason?: string;
+  cancel?: string;
+}
+
+/** Register quick unlock for a signed-in user (native prompt or WebAuthn). */
+export async function register(
+  user: { id: string; username: string; displayName: string },
+  texts?: PromptTexts,
+): Promise<BiometricResult> {
+  if (isNative()) {
+    const res = await nativePrompt(texts?.reason ?? "تأكيد الهوية لتفعيل الفتح السريع", texts?.cancel ?? "إلغاء");
+    if (!res.ok) return res;
+    const binding: BiometricBinding = {
+      userId: user.id,
+      username: user.username,
+      displayName: user.displayName,
+      kind: "native",
+      createdAt: Date.now(),
+    };
+    saveBinding(binding);
+    return { ok: true, value: binding };
+  }
+
+  if (!(await webAvailable())) return { ok: false, error: "unsupported" };
   try {
     const challenge = randomBytes(32);
     const userId = new TextEncoder().encode(user.id.slice(0, 64));
@@ -150,29 +282,39 @@ export async function register(user: { id: string; username: string; displayName
       userId: user.id,
       username: user.username,
       displayName: user.displayName,
+      kind: "webauthn",
       credentialId: b64u.encode(cred.rawId),
       createdAt: Date.now(),
     };
     saveBinding(binding);
     return { ok: true, value: binding };
   } catch (e) {
-    return { ok: false, error: classify(e) };
+    return { ok: false, error: classifyWebError(e) };
   }
 }
 
-/** Verify the registered credential (biometric prompt) for the bound user. */
-export async function verify(userId?: string): Promise<BiometricResult> {
+/** Verify the quick-unlock prompt for the bound user. */
+export async function verify(userId?: string, texts?: PromptTexts): Promise<BiometricResult> {
   const binding = loadBinding();
   if (!binding) return { ok: false, error: "none" };
   if (userId && binding.userId !== userId) return { ok: false, error: "mismatch" };
-  if (!supported()) return { ok: false, error: "unsupported" };
+
+  // Native binding → OS prompt. A WebAuthn binding uses the browser
+  // authenticator, unless the browser has none but the app shell is native.
+  if (binding.kind === "native" || (isNative() && !webCryptoSupported())) {
+    const res = await nativePrompt(texts?.reason ?? "تأكيد الهوية لفتح التطبيق", texts?.cancel ?? "الرقم السري");
+    if (!res.ok) return res;
+    return { ok: true, value: binding };
+  }
+
+  if (!webCryptoSupported()) return { ok: false, error: "unsupported" };
   try {
     const challenge = randomBytes(32);
     const cred = (await navigator.credentials.get({
       publicKey: {
         challenge: challenge as unknown as BufferSource,
         allowCredentials: [
-          { type: "public-key", id: b64u.decode(binding.credentialId) as unknown as BufferSource },
+          { type: "public-key", id: b64u.decode(binding.credentialId ?? "") as unknown as BufferSource },
         ],
         userVerification: "required",
         timeout: 60_000,
@@ -182,18 +324,14 @@ export async function verify(userId?: string): Promise<BiometricResult> {
     if (!cred) return { ok: false, error: "failed" };
     const response = cred.response as AuthenticatorAssertionResponse | undefined;
     if (!response) return { ok: false, error: "failed" };
-    const returned = b64u.encode(cred.rawId);
-    if (returned !== binding.credentialId) return { ok: false, error: "mismatch" };
+    if (b64u.encode(cred.rawId) !== binding.credentialId) return { ok: false, error: "mismatch" };
     // clientDataJSON carries the challenge we just minted — reject replays.
-    const clientData = JSON.parse(new TextDecoder().decode(response.clientDataJSON)) as {
-      challenge?: string;
-      origin?: string;
-    };
+    const clientData = JSON.parse(new TextDecoder().decode(response.clientDataJSON)) as { challenge?: string };
     if (clientData.challenge !== b64u.encode(challenge.buffer as ArrayBuffer)) {
       return { ok: false, error: "mismatch" };
     }
     return { ok: true, value: binding };
   } catch (e) {
-    return { ok: false, error: classify(e) };
+    return { ok: false, error: classifyWebError(e) };
   }
 }

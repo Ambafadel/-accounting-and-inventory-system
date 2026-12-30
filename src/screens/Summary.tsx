@@ -2,8 +2,14 @@ import { useDeferredValue, useMemo, useState } from "react";
 import { useI18n } from "@/i18n";
 import ScanModal from "@/components/ScanModal";
 import VirtualTable from "@/components/VirtualTable";
+import FilterBar, { useFilterOptions } from "@/components/FilterBar";
+import ShareButton from "@/components/ShareButton";
 import { kg, num } from "@/lib/format";
 import { exportExcel, exportPdf } from "@/lib/export";
+import type { ShareOutcome } from "@/lib/share";
+import { notify } from "@/lib/toast";
+import { emptyFilter, filterInventory, filterValueCount } from "@/domain/filters";
+import type { FilterSet } from "@/domain/filters";
 import { Card, Btn, Input, Kpi, Empty, Skeleton } from "@/components/ui";
 import { IconSearch, IconExcel, IconPdf, IconPackage, IconPackageOpen, IconBoxes, IconRows, IconScan } from "@/components/icons";
 import { useData } from "@/store/data";
@@ -19,6 +25,7 @@ export default function Summary() {
   const items = useData((s) => s.items);
   const [q, setQ] = useState("");
   const [onlyStock, setOnlyStock] = useState(false);
+  const [filter, setFilter] = useState<FilterSet>(emptyFilter());
   const [limit, setLimit] = useState(PAGE);
   const [scanOpen, setScanOpen] = useState(false);
 
@@ -27,9 +34,10 @@ export default function Summary() {
   const needle = useDeferredValue(q.trim().toLowerCase());
 
   const itemMap = useMemo(() => new Map(items.map((i) => [i.id, i])), [items]);
+  const { itemOptions, sizeOptions, packageOptions } = useFilterOptions(items, inventory);
 
   const rows = useMemo(() => {
-    return inventory
+    return filterInventory(inventory, filter)
       .filter((r) => (onlyStock ? r.qty > 0 : true))
       .filter((r) => {
         if (!needle) return true;
@@ -40,7 +48,7 @@ export default function Summary() {
         );
       })
       .sort((a, b) => Math.abs(b.qty) - Math.abs(a.qty));
-  }, [inventory, needle, onlyStock, itemMap]);
+  }, [inventory, needle, onlyStock, itemMap, filter]);
 
   const totals = useMemo(() => {
     let packed = 0, raw = 0;
@@ -58,6 +66,14 @@ export default function Summary() {
     Size: r.size, Package: r.packageType, Warehouse: r.warehouseId,
     Location: r.location, Batch: r.batchNo, Stage: r.stage, QtyKg: r.qty, AvgCost: Math.round(r.avgCost),
   })), [rows, itemMap]);
+
+  const reportOutcome = (res: ShareOutcome) => {
+    const tone = res.status === "shared" || res.status === "saved" ? "ok" : res.status === "cancelled" ? "warn" : "err";
+    const key = res.status === "shared" ? "share_ok" : res.status === "saved" ? "share_saved" : res.status === "cancelled" ? "share_cancelled" : res.status === "unavailable" ? "share_unavailable" : "share_failed";
+    notify(t(key), tone);
+  };
+
+  const filterCount = filterValueCount(filter);
 
   return (
     <div className="space-y-4">
@@ -86,8 +102,26 @@ export default function Summary() {
             <input type="checkbox" className="accent-teal-600" checked={onlyStock} onChange={(e) => setOnlyStock(e.target.checked)} />
             {t("summary_onlyWithStock")}
           </label>
-          <Btn variant="teal" icon={<IconExcel />} onClick={() => exportExcel("summary.xlsx", [{ name: "Summary", rows: excelRows }])}>Excel</Btn>
-          <Btn variant="ghost" icon={<IconPdf />} onClick={() => exportPdf("summary.pdf", t("summary_title"), Object.keys(excelRows[0] ?? { Item: "" }), excelRows.map((r) => Object.values(r)))}>PDF</Btn>
+          <Btn variant="teal" icon={<IconExcel />} onClick={async () => reportOutcome(await exportExcel("summary.xlsx", [{ name: "Summary", rows: excelRows }]))}>Excel</Btn>
+          <Btn variant="ghost" icon={<IconPdf />} onClick={async () => reportOutcome(await exportPdf("summary.pdf", t("summary_title"), Object.keys(excelRows[0] ?? { Item: "" }), excelRows.map((r) => Object.values(r))))}>PDF</Btn>
+          <ShareButton
+            label={t("share_summary")}
+            action={async () => exportExcel(`summary-${new Date().toISOString().slice(0, 10)}.xlsx`, [{ name: "Summary", rows: excelRows }], { title: t("summary_title") })}
+          />
+        </div>
+        <div className="mt-3 border-t border-slate-200/70 pt-3 dark:border-slate-700/50">
+          <FilterBar
+            filter={filter}
+            onChange={(f) => { setFilter(f); setLimit(PAGE); }}
+            itemOptions={itemOptions}
+            sizeOptions={sizeOptions}
+            packageOptions={packageOptions}
+          />
+          {filterCount > 0 && (
+            <p className="mt-2 text-[11px] text-slate-400">
+              {t("filter_results")}: {num(rows.length, locale)} / {num(inventory.length, locale)}
+            </p>
+          )}
         </div>
       </Card>
 

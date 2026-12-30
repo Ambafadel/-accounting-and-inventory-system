@@ -5,8 +5,10 @@ import { useSession } from "@/store/session";
 import { seedIfEmpty } from "@/lib/seed";
 import { useData } from "@/store/data";
 import { initPerf, recordNav } from "@/lib/perf";
+import * as bio from "@/lib/biometric";
 import TopBar from "@/components/TopBar";
 import BottomNav from "@/components/BottomNav";
+import Toaster from "@/components/Toaster";
 import Auth from "@/screens/Auth";
 import Home from "@/screens/Home";
 import { IconLoader } from "@/components/icons";
@@ -39,6 +41,41 @@ function Shell() {
       .then(() => setReady(true));
   }, [load]);
 
+  // Re-lock after the app was left in the background for a while, so opening
+  // it again asks for the fingerprint (or PIN). The OS biometric prompt and
+  // the share sheet briefly background the app; those are ignored.
+  useEffect(() => {
+    let hiddenAt = 0;
+    const shouldLock = async () => {
+      if (!hiddenAt) return;
+      const away = Date.now() - hiddenAt;
+      hiddenAt = 0;
+      if (away < 60_000) return; // short hop (share sheet, notification) → stay unlocked
+      if (bio.isPromptActive() || bio.sincePromptEnded() < 3000) return;
+      const binding = bio.loadBinding();
+      if (!binding) return;
+      if (!useSession.getState().currentUser) return;
+      if (!(await bio.available())) return;
+      useSession.getState().lock();
+    };
+    const onState = (active: boolean) => {
+      if (!active) { hiddenAt = Date.now(); return; }
+      void shouldLock();
+    };
+
+    if (bio.isNative()) {
+      // Android/iOS: the App plugin reports real foreground/background changes.
+      let remove: (() => void) | undefined;
+      void import("@capacitor/app").then(({ App }) =>
+        App.addListener("appStateChange", ({ isActive }) => onState(isActive)).then((h) => { remove = () => void h.remove(); }),
+      );
+      return () => { remove?.(); };
+    }
+    const onVisibility = () => onState(typeof document === "undefined" ? true : document.visibilityState === "visible");
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => document.removeEventListener("visibilitychange", onVisibility);
+  }, []);
+
   // Route-transition timing for the perf panel (first render only records the
   // start mark, subsequent navigations record the delta).
   useEffect(() => { recordNav(location.pathname); }, [location.pathname]);
@@ -56,6 +93,7 @@ function Shell() {
     return (
       <div className="min-h-screen bg-slate-50 px-3 py-6 dark:bg-slate-950">
         <Auth />
+        <Toaster />
       </div>
     );
   }
@@ -80,6 +118,7 @@ function Shell() {
         </Suspense>
       </main>
       <BottomNav />
+      <Toaster />
     </div>
   );
 }

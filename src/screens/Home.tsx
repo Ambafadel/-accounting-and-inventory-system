@@ -1,16 +1,20 @@
-import { useMemo } from "react";
+import { useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { useI18n } from "@/i18n";
 import { kg, num, date, todayISO } from "@/lib/format";
 import { Card, Kpi, Btn, Badge, Empty, SeverityIcon, Skeleton } from "@/components/ui";
 import BrandMark from "@/components/BrandMark";
+import AlertFixModal from "@/components/AlertFixModal";
+import ShareButton from "@/components/ShareButton";
 import {
   IconReceipt, IconPackagePlus, IconTruck, IconClipboardList, IconPackageCheck, IconPackageOpen,
   IconInbox, IconSnowflake, IconBell, IconPlus, IconShield, IconSparkles, IconCircleAlert,
-  IconMapPin, IconPhone, IconPencil, IconRocket, IconRefresh,
+  IconMapPin, IconPhone, IconPencil, IconRocket, IconRefresh, IconChevronLeft, IconChevronRight,
 } from "@/components/icons";
-import { useData } from "@/store/data";
+import { useData, refreshHot } from "@/store/data";
 import { usePwa } from "@/lib/pwa";
+import { exportExcel } from "@/lib/export";
+import type { AlertItem } from "@/types";
 
 export default function Home() {
   const { t, locale } = useI18n();
@@ -21,6 +25,7 @@ export default function Home() {
   const inventory = useData((s) => s.inventory);
   const alerts = useData((s) => s.alerts);
   const qtyByVoucher = useData((s) => s.qtyByVoucher);
+  const [fixAlert, setFixAlert] = useState<AlertItem | null>(null);
   const canInstall = usePwa((s) => s.canInstall);
   const installed = usePwa((s) => s.installed);
   const iosHint = usePwa((s) => s.iosHint);
@@ -108,7 +113,31 @@ export default function Home() {
         </div>
         <div className="relative mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-slate-200/70 pt-2.5 dark:border-slate-700/50">
           <p className="text-[11px] text-slate-400">{date(today, locale)} · {t("version")}</p>
-          <Btn variant="teal" size="sm" icon={<IconPlus />} onClick={() => navigate("/entry")}>{t("home_addReceipt")}</Btn>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Btn variant="teal" size="sm" icon={<IconPlus />} onClick={() => navigate("/entry")}>{t("home_addReceipt")}</Btn>
+            <ShareButton
+              size="sm"
+              variant="ghost"
+              label={t("share_summary")}
+              action={() => exportExcel(
+                `lulua-${today}.xlsx`,
+                [{
+                  name: "Summary",
+                  rows: [
+                    { Metric: t("home_receiptToday"), Value: summary.receipt },
+                    { Metric: t("home_packingToday"), Value: summary.packing },
+                    { Metric: t("home_disburseToday"), Value: summary.disbursement },
+                    { Metric: t("home_vouchersToday"), Value: summary.count },
+                    { Metric: t("home_envelopeAvailable"), Value: stock.packed },
+                    { Metric: t("home_rawAvailable"), Value: stock.raw },
+                    { Metric: t("home_reserved"), Value: stock.reserved },
+                    ...topAlerts.map((a) => ({ Metric: a.title, Value: a.detail ?? "" })),
+                  ],
+                }],
+                { title: facilityName },
+              )}
+            />
+          </div>
         </div>
       </Card>
 
@@ -157,10 +186,19 @@ export default function Home() {
         ) : (
           <ul className="space-y-1.5">
             {topAlerts.map((a) => (
-              <li key={a.id} className="animate-enter flex items-center gap-2 rounded-lg bg-slate-100 px-2.5 py-1.5 text-xs transition-colors hover:bg-slate-200/70 dark:bg-slate-800/60 dark:hover:bg-slate-800">
-                <SeverityIcon severity={a.severity} />
-                <span className="flex-1 text-slate-700 dark:text-slate-200">{a.title}</span>
-                <span className="shrink-0 text-slate-500">{a.detail ?? date(a.at, locale)}</span>
+              <li key={a.id}>
+                <button
+                  type="button"
+                  onClick={() => setFixAlert(a)}
+                  title={t("alert_action")}
+                  className="animate-enter flex w-full items-center gap-2 rounded-lg bg-slate-100 px-2.5 py-1.5 text-start text-xs transition-colors hover:bg-slate-200/70 active:scale-[0.99] dark:bg-slate-800/60 dark:hover:bg-slate-800"
+                >
+                  <SeverityIcon severity={a.severity} />
+                  <span className="flex-1 text-slate-700 dark:text-slate-200">{a.title}</span>
+                  <span className="shrink-0 text-slate-500">{a.detail ?? date(a.at, locale)}</span>
+                  <IconChevronLeft size={13} className="shrink-0 text-slate-400 rtl:hidden" />
+                  <IconChevronRight size={13} className="hidden shrink-0 text-slate-400 rtl:block" />
+                </button>
               </li>
             ))}
             {alerts.length > topAlerts.length && (
@@ -216,6 +254,13 @@ export default function Home() {
           </div>
         )}
       </Card>
+
+      <AlertFixModal
+        alert={fixAlert}
+        open={!!fixAlert}
+        onClose={() => setFixAlert(null)}
+        onFixed={() => { void refreshHot(); }}
+      />
     </div>
   );
 }

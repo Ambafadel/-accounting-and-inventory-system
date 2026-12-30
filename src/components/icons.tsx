@@ -11,7 +11,8 @@ import {
   Sun, Thermometer, Trash2, TrendingDown, TrendingUp, TriangleAlert, Truck, Upload, UserPlus,
   Users, Wallet, Warehouse, X,
   Building2, Camera, CameraOff, Cpu, DownloadCloud, Fingerprint, HardDrive, Image as ImageIcon,
-  ImagePlus, MapPin, MemoryStick, Pencil, Phone, Rocket, Smartphone, Timer, Wifi, WifiOff, Zap,
+  ImagePlus, ListFilter, MapPin, MemoryStick, Pencil, Phone, Rocket, Share2, SlidersHorizontal, SquareCheck,
+  Smartphone, Timer, Wifi, WifiOff, Zap,
 } from "lucide-react";
 
 type IconProps = Omit<LucideProps, "ref"> & { title?: string };
@@ -138,3 +139,8 @@ export const IconTimer = make(Timer);
 export const IconZap = make(Zap);
 export const IconBuilding = make(Building2);
 export const IconPhone = make(Phone);
+
+export const IconShare = make(Share2);
+export const IconFilterList = make(ListFilter);
+export const IconSliders = make(SlidersHorizontal);
+export const IconSquareCheck = make(SquareCheck);

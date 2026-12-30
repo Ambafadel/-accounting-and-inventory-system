@@ -1,9 +1,9 @@
 // Barcode capture — one API, three back-ends, picked at runtime:
 //
-//  1. Native (Capacitor Android build): if the optional
-//     `@capacitor-mlkit/barcode-scanning` plugin is installed, we call it via
-//     the Capacitor global (no npm dependency required to build this repo).
-//     The plugin uses ML Kit on-device — fast, works offline.
+//  1. Native (Capacitor Android build): the `@capacitor-mlkit/barcode-scanning`
+//     plugin (bundled dependency) opens the Google ML Kit scanner on-device —
+//     fast, offline, no camera code of our own. Only called on native
+//     platforms; in a browser `Capacitor.isNativePlatform()` is false.
 //  2. Web: the `BarcodeDetector` API (Chromium / Android WebView) reading
 //     frames from a `getUserMedia` stream into a <video> + <canvas>.
 //  3. Manual entry: the dialog always offers a text field, so barcode capture
@@ -12,6 +12,9 @@
 // `detectFromImage()` decodes a still photo/PDF file with `BarcodeDetector`
 // when available, so the user can also pick a picture of the label.
 
+import { Capacitor } from "@capacitor/core";
+import { BarcodeScanner, BarcodeFormat } from "@capacitor-mlkit/barcode-scanning";
+
 export interface ScanResult {
   ok: boolean;
   value?: string;
@@ -19,40 +22,27 @@ export interface ScanResult {
   error?: "unsupported" | "denied" | "cancelled" | "none" | "failed";
 }
 
-interface MlkitPlugin {
-  isSupported?: () => Promise<{ supported: boolean }>;
-  requestPermissions?: () => Promise<{ camera?: string }>;
-  scan?: (opts?: { formats?: string[] }) => Promise<{ barcodes?: { rawValue?: string; displayValue?: string; format?: string }[] }>;
-}
-
-function capPlugins(): Record<string, MlkitPlugin> | null {
-  try {
-    const cap = (globalThis as unknown as { Capacitor?: { isNativePlatform?: () => boolean; Plugins?: Record<string, MlkitPlugin> } }).Capacitor;
-    if (!cap || typeof cap.isNativePlatform !== "function" || !cap.isNativePlatform()) return null;
-    return cap.Plugins ?? null;
-  } catch {
-    return null;
-  }
+/** True only inside the packaged Android/iOS app (not in a browser). */
+export function isNativePlatform(): boolean {
+  try { return Capacitor.isNativePlatform(); } catch { return false; }
 }
 
 /** Native ML Kit scanning (Capacitor). Resolves unsupported when unavailable. */
 export async function scanNative(): Promise<ScanResult> {
-  const plugins = capPlugins();
-  const plugin = plugins?.BarcodeScanning;
-  if (!plugin || typeof plugin.scan !== "function") return { ok: false, error: "unsupported" };
+  if (!isNativePlatform()) return { ok: false, error: "unsupported" };
   try {
-    if (plugin.isSupported) {
-      const s = await plugin.isSupported();
-      if (!s?.supported) return { ok: false, error: "unsupported" };
-    }
-    if (plugin.requestPermissions) {
-      const p = await plugin.requestPermissions();
-      if (p?.camera && p.camera !== "granted" && p.camera !== "limited") {
-        return { ok: false, error: "denied" };
-      }
-    }
-    const res = await plugin.scan({ formats: ["QR_CODE", "CODE_128", "EAN_13", "EAN_8", "UPC_A", "CODE_39", "ITF"] });
-    const first = res?.barcodes?.[0];
+    const support = await BarcodeScanner.isSupported();
+    if (!support?.supported) return { ok: false, error: "unsupported" };
+    const perms = await BarcodeScanner.requestPermissions();
+    const cam = perms?.camera;
+    if (cam && cam !== "granted" && cam !== "limited") return { ok: false, error: "denied" };
+    const res = await BarcodeScanner.scan({
+      formats: [
+        BarcodeFormat.QrCode, BarcodeFormat.Code128, BarcodeFormat.Ean13, BarcodeFormat.Ean8,
+        BarcodeFormat.UpcA, BarcodeFormat.Code39, BarcodeFormat.Itf,
+      ],
+    });
+    const first = res?.barcodes?.[0] as { rawValue?: string; displayValue?: string; format?: string } | undefined;
     const value = first?.rawValue || first?.displayValue;
     if (!value) return { ok: false, error: "cancelled" };
     return { ok: true, value, format: first?.format };
@@ -63,8 +53,8 @@ export async function scanNative(): Promise<ScanResult> {
 }
 
 export function isNativeScanAvailable(): boolean {
-  const plugins = capPlugins();
-  return !!plugins?.BarcodeScanning && typeof plugins.BarcodeScanning.scan === "function";
+  // The plugin is bundled with the Android build; the browser never calls it.
+  return isNativePlatform();
 }
 
 // ---- web BarcodeDetector --------------------------------------------------

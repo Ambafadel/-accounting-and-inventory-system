@@ -5,15 +5,18 @@ import { useSession, can } from "@/store/session";
 import { db } from "@/db/schema";
 import { uid, todayISO, num } from "@/lib/format";
 import { computeFifoDraws, validatePackingLinks } from "@/domain/fifo";
+import { autoLinkDraws, computeAutoLinks, loadUnpackedReceiptLines, MAX_PACKING_LINKS, type UnpackedReceiptLine } from "@/domain/packingAuto";
 import { applyReceipt, applyPacking, applyDisbursement } from "@/domain/balances";
 import { canModifyVoucher } from "@/domain/closure";
 import { enqueue } from "@/domain/sync";
 import { refreshHot, useData } from "@/store/data";
 import { Card, Btn, Field, Input, Select, Tabs, Badge, Toast, Empty } from "@/components/ui";
+import ShareButton from "@/components/ShareButton";
+import { shareText } from "@/lib/share";
 import ScanModal from "@/components/ScanModal";
 import {
   IconReceipt, IconPackagePlus, IconTruck, IconPlus, IconSave, IconFilePen, IconCheckCheck,
-  IconRefresh, IconX, IconClipboardList, IconScan,
+  IconRefresh, IconX, IconClipboardList, IconScan, IconSquareCheck, IconLink,
 } from "@/components/icons";
 import type { Voucher, VoucherLine, VoucherType, PackingReceiptLink } from "@/types";
 
@@ -52,12 +55,17 @@ export default function Entry() {
   const [laborCost, setLaborCost] = useState(0);
   const [transportCost, setTransportCost] = useState(0);
   const [lines, setLines] = useState<LineDraft[]>([blankLine()]);
-  const [links, setLinks] = useState<{ receiptVoucherId: string; receiptLineId: string; batchNo: string; qty: number }[]>([]);
+  const [links, setLinks] = useState<{ receiptVoucherId: string; receiptLineId: string; batchNo: string; qty: number; key?: string }[]>([]);
   const [openReceipts, setOpenReceipts] = useState<{ voucher: Voucher; line: VoucherLine }[]>([]);
   const [msg, setMsg] = useState("");
   const [saving, setSaving] = useState(false);
   const [drafts, setDrafts] = useState<Voucher[]>([]);
   const [scanIdx, setScanIdx] = useState<number | null>(null);
+  // «مربع صغير»: when ticked, saving a packing voucher auto-links the
+  // un-packed / partly packed receipt lines (by inventory key, FIFO).
+  const [autoLinkUnpacked, setAutoLinkUnpacked] = useState(false);
+  const [autoLinkMsg, setAutoLinkMsg] = useState("");
+  const [unpacked, setUnpacked] = useState<UnpackedReceiptLine[]>([]);
 
   // Reference lists come from the shared cache (loaded once at boot).
   useEffect(() => {
@@ -100,6 +108,18 @@ export default function Entry() {
     })();
   }, [type]);
 
+  // Remaining unpacked quantity per receipt line — the auto-link checkbox
+  // links only what is un-packed or not fully packed (by inventory key).
+  useEffect(() => {
+    if (type !== "packing") { setUnpacked([]); return; }
+    let live = true;
+    loadUnpackedReceiptLines().then((rows) => { if (live) setUnpacked(rows); }).catch(() => { if (live) setUnpacked([]); });
+    return () => { live = false; };
+  }, [type, saving]);
+
+  const unpackedByLine = useMemo(() => new Map(unpacked.map((u) => [u.line.id, u])), [unpacked]);
+  const totalUnpacked = useMemo(() => unpacked.reduce((s, u) => s + u.remaining, 0), [unpacked]);
+
   const totalQty = useMemo(() => lines.reduce((s, l) => s + (Number(l.qty) || 0), 0), [lines]);
   const totalCost = useMemo(
     () => lines.reduce((s, l) => s + (Number(l.qty) || 0) * ((Number(l.unitCost) || 0) + (Number(l.extraUnitCost) || 0)), 0),
@@ -116,14 +136,89 @@ export default function Entry() {
       itemId: l.itemId, size: l.size, packageType: l.packageType,
       warehouseId, location, neededQty: l.qty,
     });
-    setLinks(draws);
+    const withKey = await Promise.all(draws.map(async (d) => {
+      const rv = await db.vouchers.get(d.receiptVoucherId);
+      const rl = await db.voucherLines.get(d.receiptLineId);
+      return { ...d, key: rv && rl ? receiptKey(rv, rl) : undefined };
+    }));
+    setLinks(withKey);
     setMsg(`${t("entry_autoFifo")}: ${draws.length} / 5`);
   };
 
   const addLink = (voucher: Voucher, line: VoucherLine) => {
-    if (links.length >= 5) { setMsg(t("entry_maxLinks") || "max 5"); return; }
+    if (links.length >= MAX_PACKING_LINKS) { setMsg(t("entry_maxLinks") || "max 5"); return; }
     if (links.some((x) => x.receiptLineId === line.id)) return;
-    setLinks((ls) => [...ls, { receiptVoucherId: voucher.id, receiptLineId: line.id, batchNo: line.batchNo ?? "", qty: line.qty }]);
+    setLinks((ls) => [...ls, {
+      receiptVoucherId: voucher.id, receiptLineId: line.id, batchNo: line.batchNo ?? "", qty: line.qty,
+      key: receiptKey(voucher, line),
+    }]);
+  };
+
+  /** The raw inventory key of a receipt line — «الربط عن طريق المفتاح». */
+  const receiptKey = (v: Voucher, l: VoucherLine) =>
+    [l.itemId, l.size, l.packageType, v.warehouseId ?? "main", v.location ?? "default", l.batchNo ?? v.batchNo ?? "NA", "raw"].join("\u0000");
+
+  const needsOf = (packingLines: LineDraft[]) =>
+    packingLines
+      .filter((l) => l.itemId && Number(l.qty) > 0)
+      .map((l) => ({ itemId: l.itemId, size: l.size, packageType: l.packageType, qty: Number(l.qty) }));
+
+  /**
+   * «الربط عن طريق المفتاح»: compute the auto links for the current packing
+   * lines from the un-packed / partly packed receipt lines (FIFO by key).
+   * Live sync uses the already-loaded list (pure, no DB round-trip); `save()`
+   * re-runs `computeAutoLinks` against the DB so it is never stale.
+   */
+  const runAutoLink = async (packingLines: LineDraft[], fresh = false): Promise<{ receiptVoucherId: string; receiptLineId: string; batchNo: string; qty: number; key?: string }[]> => {
+    const needs = needsOf(packingLines);
+    if (needs.length === 0) return [];
+    const res = fresh
+      ? await computeAutoLinks({ lines: needs, warehouseId, maxLinks: MAX_PACKING_LINKS })
+      : autoLinkDraws(unpacked, needs, { warehouseId, maxLinks: MAX_PACKING_LINKS });
+    return res.draws.map((d) => ({
+      receiptVoucherId: d.receiptVoucherId, receiptLineId: d.receiptLineId,
+      batchNo: d.batchNo, qty: d.qty, key: d.key,
+    }));
+  };
+
+  const applyAutoLink = async (packingLines: LineDraft[]) => {
+    const needs = needsOf(packingLines);
+    const draws = await runAutoLink(packingLines);
+    if (draws.length === 0) {
+      setAutoLinkMsg(t("entry_autoLinkNone"));
+      return draws;
+    }
+    setLinks(draws);
+    // Report how much of the requested quantity could not be covered.
+    const covered = draws.reduce((s, d) => s + d.qty, 0);
+    const requested = needs.reduce((s, n) => s + n.qty, 0);
+    const uncovered = Math.max(0, requested - covered);
+    setAutoLinkMsg(
+      uncovered > 1e-6
+        ? `${t("entry_autoLinkDone", { n: draws.length })} · ${t("entry_unpackedRemaining")}: ${num(uncovered, locale)} kg`
+        : t("entry_autoLinkDone", { n: draws.length }),
+    );
+    return draws;
+  };
+
+  // While the checkbox is on, keep the links in sync with the packing lines
+  // (debounced so typing a quantity does not hammer IndexedDB).
+  useEffect(() => {
+    if (type !== "packing" || !autoLinkUnpacked) return;
+    const hasLine = lines.some((l) => l.itemId && Number(l.qty) > 0);
+    if (!hasLine) return;
+    const timer = setTimeout(() => { void applyAutoLink(lines); }, 250);
+    return () => clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [type, autoLinkUnpacked, lines, warehouseId, unpacked]);
+
+  const toggleAutoLink = async (checked: boolean) => {
+    setAutoLinkUnpacked(checked);
+    if (!checked) { setAutoLinkMsg(""); return; }
+    const hasLine = lines.some((l) => l.itemId && Number(l.qty) > 0);
+    if (!hasLine) { setAutoLinkMsg(t("entry_autoLinkHint")); return; }
+    // Links immediately; the debounced effect keeps them in sync afterwards.
+    await applyAutoLink(lines);
   };
 
   const nextNumber = async (tp: VoucherType) => {
@@ -145,10 +240,15 @@ export default function Entry() {
       await db.vouchers.put({ ...v, status: "posted", updatedAt: Date.now() });
       if (v.type === "receipt") await applyReceipt(v, vLines);
       if (v.type === "packing") {
-        await applyPacking(
-          v, vLines,
-          links.map((l) => ({ receiptVoucherId: l.receiptVoucherId, receiptLineId: l.receiptLineId, batchNo: "", qty: l.qty })),
-        );
+        // Resolve the source batch name for each stored link (the link row
+        // itself only stores the ids + qty; the key carries the batch too).
+        const resolved = await Promise.all(links.map(async (l) => {
+          let batchNo = l.key ? l.key.split("\u0000")[5] ?? "" : "";
+          if (!batchNo && l.receiptLineId) batchNo = (await db.voucherLines.get(l.receiptLineId))?.batchNo ?? "";
+          if (!batchNo) batchNo = (await db.vouchers.get(l.receiptVoucherId))?.batchNo ?? "";
+          return { receiptVoucherId: l.receiptVoucherId, receiptLineId: l.receiptLineId, batchNo, qty: l.qty };
+        }));
+        await applyPacking(v, vLines, resolved);
       }
       if (v.type === "disbursement") await applyDisbursement(v, vLines);
       await enqueue("vouchers", v.id, "upsert", { ...v, status: "posted" });
@@ -196,10 +296,22 @@ export default function Entry() {
         }));
       if (vLines.length === 0) { setMsg(t("msg_error")); setSaving(false); return; }
 
+      // «مربع صغير»: when ticked, link the un-packed / partly packed receipt
+      // lines automatically (by inventory key, FIFO) instead of using the
+      // manual selection; otherwise keep whatever the user picked.
+      let effectiveLinks = links;
+      if (type === "packing" && autoLinkUnpacked) {
+        const auto = await runAutoLink(lines, true);
+        if (auto.length > 0) {
+          effectiveLinks = auto;
+          setLinks(auto);
+        }
+      }
+
       if (type === "packing") {
-        const plinksForCheck: PackingReceiptLink[] = links.map((l) => ({
+        const plinksForCheck: PackingReceiptLink[] = effectiveLinks.map((l) => ({
           id: uid("lk-"), packingVoucherId: voucher.id, receiptVoucherId: l.receiptVoucherId,
-          receiptLineId: l.receiptLineId, qty: l.qty,
+          receiptLineId: l.receiptLineId, qty: l.qty, key: l.key,
         }));
         const receiptIds = [...new Set(plinksForCheck.map((l) => l.receiptVoucherId))];
         const receiptLines: VoucherLine[] = [];
@@ -213,16 +325,16 @@ export default function Entry() {
       await db.vouchers.put(voucher);
       await db.voucherLines.bulkPut(vLines);
       if (type === "packing") {
-        const plinks: PackingReceiptLink[] = links.map((l) => ({
+        const plinks: PackingReceiptLink[] = effectiveLinks.map((l) => ({
           id: uid("lk-"), packingVoucherId: voucher.id, receiptVoucherId: l.receiptVoucherId,
-          receiptLineId: l.receiptLineId, qty: l.qty,
+          receiptLineId: l.receiptLineId, qty: l.qty, key: l.key,
         }));
         await db.packingLinks.bulkPut(plinks);
       }
 
       if (!asDraft) {
         if (type === "receipt") await applyReceipt(voucher, vLines);
-        if (type === "packing") await applyPacking(voucher, vLines, links);
+        if (type === "packing") await applyPacking(voucher, vLines, effectiveLinks);
         if (type === "disbursement") await applyDisbursement(voucher, vLines);
       }
       await enqueue("vouchers", voucher.id, "upsert", voucher);
@@ -233,13 +345,28 @@ export default function Entry() {
       });
       refreshHot();
       setMsg(asDraft ? t("draft") : t("msg_posted"));
-      setLines([blankLine()]); setLinks([]); setNotes("");
+      setLines([blankLine()]); setLinks([]); setNotes(""); setAutoLinkMsg("");
       await loadDrafts();
     } catch (e) {
       setMsg(t("msg_error"));
     } finally {
       setSaving(false);
     }
+  };
+
+  // Share a text summary of the voucher being entered (works on every screen
+  // via the OS share sheet on Android and the Web Share API in browsers).
+  const shareDraft = async () => {
+    const itemName = (id: string) => items.find((i) => i.id === id)?.name ?? id;
+    const head = `${type === "receipt" ? t("entry_receipt") : type === "packing" ? t("entry_packing") : t("entry_disbursement")} — ${date}`;
+    const body = lines
+      .filter((l) => l.itemId && Number(l.qty) > 0)
+      .map((l) => `• ${itemName(l.itemId)} · ${l.size} · ${l.packageType} · ${num(l.qty, locale)} kg`)
+      .join("\n");
+    const linksText = type === "packing" && links.length > 0
+      ? `\n${t("entry_linkReceipts")}:\n` + links.map((l) => `• ${l.batchNo} — ${num(l.qty, locale)} kg`).join("\n")
+      : "";
+    return shareText(`${head}\n${body}${linksText}\n${t("entry_qty")}: ${num(totalQty, locale)} kg`, { title: head, dialogTitle: head });
   };
 
   const suppliers = parties.filter((p) => p.kind === "supplier");
@@ -352,9 +479,35 @@ export default function Entry() {
             <h2 className="text-sm font-bold text-slate-800 dark:text-slate-100">{t("entry_linkReceipts")}</h2>
             <div className="flex gap-2">
               <Btn variant="teal" size="sm" icon={<IconRefresh />} onClick={autoFifo}>{t("entry_autoFifo")}</Btn>
-              <Btn variant="ghost" size="sm" icon={<IconX />} onClick={() => setLinks([])}>{t("entry_clearLinks")}</Btn>
+              <Btn variant="ghost" size="sm" icon={<IconX />} onClick={() => { setLinks([]); setAutoLinkUnpacked(false); setAutoLinkMsg(""); }}>{t("entry_clearLinks")}</Btn>
             </div>
           </div>
+          {/* «مربع صغير»: auto-link the un-packed / partly packed receipts by key */}
+          <label
+            className={`mb-2 flex cursor-pointer items-start gap-2 rounded-xl border p-2 text-xs transition-colors ${
+              autoLinkUnpacked
+                ? "border-teal-500/50 bg-teal-500/10"
+                : "border-slate-200 bg-slate-50 dark:border-slate-700/60 dark:bg-slate-800/40"
+            }`}
+            title={t("entry_autoLinkHint")}
+          >
+            <input
+              type="checkbox"
+              className="mt-0.5 h-4 w-4 shrink-0 accent-teal-600"
+              checked={autoLinkUnpacked}
+              onChange={(e) => { void toggleAutoLink(e.target.checked); }}
+            />
+            <span className="min-w-0 flex-1">
+              <span className="flex items-center gap-1.5 font-semibold text-slate-700 dark:text-slate-100">
+                <IconSquareCheck size={13} className={autoLinkUnpacked ? "text-teal-500" : "text-slate-400"} />
+                {t("entry_autoLinkUnpacked")}
+              </span>
+              <span className="mt-0.5 block text-[11px] text-slate-500">
+                {autoLinkMsg || t("entry_autoLinkHint")}
+                {totalUnpacked > 0 && ` · ${t("entry_unpackedRemaining")}: ${num(totalUnpacked, locale)} kg`}
+              </span>
+            </span>
+          </label>
           {links.length > 0 && (
             <div className="mb-2 flex flex-wrap gap-1.5">
               {links.map((l) => (
@@ -368,16 +521,33 @@ export default function Entry() {
           <p className="mb-1 text-[11px] text-slate-500">{t("entry_receiptMatch")}</p>
           <div className="scrollbar-thin max-h-40 space-y-1 overflow-y-auto">
             {openReceipts.length === 0 && <Empty text={t("empty")} icon={<IconReceipt size={20} />} />}
-            {openReceipts.map(({ voucher, line }) => (
-              <button
-                key={line.id}
-                onClick={() => addLink(voucher, line)}
-                className="flex w-full items-center justify-between rounded-lg bg-slate-100 px-2.5 py-1.5 text-xs text-slate-600 hover:bg-slate-200 dark:bg-slate-800/50 dark:text-slate-300 dark:hover:bg-slate-700/60"
-              >
-                <span>{voucher.number} · {line.batchNo ?? "—"}</span>
-                <span>{num(line.qty, locale)} kg</span>
-              </button>
-            ))}
+            {openReceipts.map(({ voucher, line }) => {
+              const u = unpackedByLine.get(line.id);
+              const remaining = u ? u.remaining : line.qty;
+              const linked = links.some((x) => x.receiptLineId === line.id);
+              return (
+                <button
+                  key={line.id}
+                  onClick={() => addLink(voucher, line)}
+                  className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-xs transition-colors ${
+                    linked
+                      ? "bg-teal-500/15 text-teal-700 dark:text-teal-300"
+                      : remaining > 0
+                        ? "bg-slate-100 text-slate-600 hover:bg-slate-200 dark:bg-slate-800/50 dark:text-slate-300 dark:hover:bg-slate-700/60"
+                        : "bg-slate-100/60 text-slate-400 dark:bg-slate-800/30"
+                  }`}
+                >
+                  <span className="min-w-0 flex-1 truncate text-start">
+                    {voucher.number} · {line.batchNo ?? "—"} · {line.size} · {line.packageType}
+                  </span>
+                  <span className="shrink-0 tabular-nums">
+                    {u && remaining < line.qty - 1e-9
+                      ? <>{t("entry_unpackedRemaining")}: <b>{num(remaining, locale)}</b> / {num(line.qty, locale)} kg</>
+                      : <>{num(remaining, locale)} kg</>}
+                  </span>
+                </button>
+              );
+            })}
           </div>
         </Card>
       )}
@@ -416,6 +586,7 @@ export default function Entry() {
       <div className="sticky bottom-0 z-10 -mx-1 flex flex-wrap items-center gap-2 rounded-xl border-t border-slate-200/80 bg-white/90 px-1 py-2 backdrop-blur dark:border-slate-700/60 dark:bg-slate-950/80">
         <Btn icon={<IconSave />} loading={saving} onClick={() => save(false)}>{t("save")} · {t("posted")}</Btn>
         <Btn variant="ghost" icon={<IconFilePen />} disabled={saving} onClick={() => save(true)}>{t("draft")}</Btn>
+        <ShareButton variant="ghost" action={shareDraft} />
         {msg && <Toast tone={msg === t("msg_error") ? "err" : "ok"}>{msg}</Toast>}
       </div>
     </div>

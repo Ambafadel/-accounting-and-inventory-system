@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { useI18n } from "@/i18n";
-import { useSession } from "@/store/session";
+import { useSession, lastUserId } from "@/store/session";
 import { db } from "@/db/schema";
 import { verifyPin } from "@/domain/security";
 import { Input, Btn, Field, Card, Toast } from "@/components/ui";
@@ -27,7 +27,14 @@ export default function Auth() {
   const pinRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
-    db.users.toArray().then((u) => setUsers(u.filter((x) => x.active)));
+    db.users.toArray().then((u) => {
+      const active = u.filter((x) => x.active);
+      setUsers(active);
+      // Cold start: pre-select the user who signed in last on this device so
+      // the fingerprint prompt / PIN entry lands on the right profile.
+      const last = lastUserId();
+      if (last && active.some((x) => x.id === last)) setSelected((cur) => cur || last);
+    });
     db.facilities.toArray().then((f) => setFacility(f[0] ?? null));
     bio.available().then(setBioAvailable);
   }, []);
@@ -59,15 +66,20 @@ export default function Auth() {
     if (locked && currentUser) unlock();
   };
 
-  // Quick unlock: the registered platform authenticator asserts presence for
+  // Quick unlock: the device's biometric prompt (native plugin on the Android
+  // app, WebAuthn platform authenticator in the browser) asserts presence for
   // the bound user, and we release the session without typing the PIN.
   const unlockWithBiometric = async () => {
     if (bioBusy || !binding) return;
     setBioBusy(true);
     setBioError("");
     try {
-      const r = await bio.verify(binding.userId);
+      const r = await bio.verify(binding.userId, {
+        reason: t("biometric_verifyPrompt"),
+        cancel: t("biometric_usePin"),
+      });
       if (!r.ok) {
+        if (r.error === "cancelled") return; // user chose the PIN instead
         setBioError(t(r.error === "unsupported" ? "biometric_notSupported" : "biometric_failed"));
         return;
       }
@@ -80,6 +92,23 @@ export default function Auth() {
       setBioBusy(false);
     }
   };
+
+  // «فتح التطبيق عن طريق البصمة»: inside the Android/iOS app the OS prompt is
+  // raised automatically as soon as the app opens (or the lock screen shows) —
+  // the PIN form stays right there as the fallback. In a browser WebAuthn
+  // requires a user gesture, so there the user taps «فتح بالبصمة» instead.
+  const autoPrompted = useRef(false);
+  const bioRef = useRef(unlockWithBiometric);
+  bioRef.current = unlockWithBiometric;
+  useEffect(() => {
+    if (autoPrompted.current) return;
+    if (!bio.isNative()) return;
+    if (!binding || !bioAvailable || users.length === 0) return;
+    autoPrompted.current = true;
+    // Let the WebView finish its first paint before the OS prompt takes over.
+    const timer = setTimeout(() => { void bioRef.current(); }, 350);
+    return () => clearTimeout(timer);
+  }, [binding, bioAvailable, users]);
 
   return (
     <div className="flex min-h-[70vh] items-center justify-center">

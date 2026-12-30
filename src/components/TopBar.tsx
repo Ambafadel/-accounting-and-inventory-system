@@ -6,7 +6,9 @@ import { db } from "@/db/schema";
 import { pendingCount } from "@/domain/sync";
 import { useData } from "@/store/data";
 import BrandMark from "@/components/BrandMark";
-import { IconSearch, IconBell, IconCloud, IconCloudCheck, IconSun, IconMoon, IconLock, IconLogout, IconLanguages, IconRocket } from "@/components/icons";
+import { IconSearch, IconBell, IconCloud, IconCloudCheck, IconSun, IconMoon, IconLock, IconLogout, IconLanguages, IconRocket, IconShare } from "@/components/icons";
+import { shareText } from "@/lib/share";
+import { notify } from "@/lib/toast";
 import { usePwa } from "@/lib/pwa";
 
 const iconBtn =
@@ -15,6 +17,7 @@ const iconBtn =
 export default function TopBar() {
   const { t, locale, setLocale } = useI18n();
   const { currentUser, theme, lock, logout, setTheme } = useSession();
+  const [sharing, setSharing] = useState(false);
   // Facility branding lives in the shared cache so Settings saves show up here
   // instantly (no re-query, no reload).
   const facility = useData((s) => s.facility);
@@ -94,6 +97,33 @@ export default function TopBar() {
         >
           <IconLanguages size={15} />
           {locale === "ar" ? "EN" : "ع"}
+        </button>
+
+        <button
+          onClick={async () => {
+            if (sharing) return;
+            setSharing(true);
+            try {
+              const facilityName = facility?.name || t("appName");
+              const lines = [facilityName];
+              if (facility?.description) lines.push(facility.description);
+              const place = [facility?.governorate, facility?.district, facility?.country].filter(Boolean).join(" · ");
+              if (place) lines.push(place);
+              if (facility?.phone) lines.push(`${t("settings_phone")}: ${facility.phone}`);
+              const res = await shareText(lines.join("\n"), { title: facilityName, dialogTitle: facilityName });
+              const tone = res.status === "shared" ? "ok" : res.status === "cancelled" ? "warn" : res.status === "saved" ? "ok" : "err";
+              const key = res.status === "shared" ? "share_ok" : res.status === "cancelled" ? "share_cancelled" : res.status === "saved" ? "share_saved" : res.status === "unavailable" ? "share_unavailable" : "share_failed";
+              notify(t(key), tone);
+            } finally {
+              setSharing(false);
+            }
+          }}
+          disabled={sharing}
+          className={`${iconBtn} hidden sm:flex`}
+          title={t("share")}
+          aria-label={t("share")}
+        >
+          <IconShare size={18} />
         </button>
 
         <button onClick={() => setTheme(theme === "dark" ? "light" : "dark")} className={iconBtn} title={t("theme")} aria-label={t("theme")}>

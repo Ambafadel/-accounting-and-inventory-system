@@ -1,6 +1,6 @@
 {
   "name": "lulua-almahrah",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "private": true,
   "description": "لؤلؤة المهرة — Offline-first accounting & inventory system for fish & marine products (Android / PWA).",
   "type": "module",
@@ -13,9 +13,17 @@
     "test": "tsx --tsconfig tsconfig.json scripts/smoke.ts && tsx --tsconfig tsconfig.json scripts/render.tsx && tsx --tsconfig tsconfig.json scripts/bench.ts",
     "test:smoke": "tsx --tsconfig tsconfig.json scripts/smoke.ts",
     "test:render": "tsx --tsconfig tsconfig.json scripts/render.tsx",
-    "bench": "tsx --tsconfig tsconfig.json scripts/bench.ts"
+    "bench": "tsx --tsconfig tsconfig.json scripts/bench.ts",
+    "android:sync": "npm run build && cap sync android",
+    "android:apk": "bash scripts/build-apk.sh"
   },
   "dependencies": {
+    "@aparajita/capacitor-biometric-auth": "^8.0.2",
+    "@capacitor-mlkit/barcode-scanning": "^6.2.0",
+    "@capacitor/app": "^6.0.3",
+    "@capacitor/core": "^6.1.2",
+    "@capacitor/filesystem": "^6.0.4",
+    "@capacitor/share": "^6.0.4",
     "dexie": "^4.0.8",
     "jspdf": "^2.5.2",
     "jspdf-autotable": "^3.8.4",
@@ -27,8 +35,8 @@
     "zustand": "^4.5.5"
   },
   "devDependencies": {
+    "@capacitor/android": "^6.2.4",
     "@capacitor/cli": "^6.1.2",
-    "@capacitor/core": "^6.1.2",
     "@types/jsdom": "^30.0.0",
     "@types/react": "^18.3.5",
     "@types/react-dom": "^18.3.0",
