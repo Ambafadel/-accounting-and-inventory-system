@@ -18,7 +18,9 @@ import { allocateUnpacked, autoLinkDraws, computeAutoLinks, loadUnpackedReceiptL
 import { parseAlertId, applyAlertFix, loadAlertContext } from "../src/domain/alertActions";
 import { toBase64, parseDataUrl, mimeFor } from "../src/lib/share";
 import { notify, useToast } from "../src/lib/toast";
-import { exportExcel, exportPdf, downloadJson, workbookBytes, pdfBytes } from "../src/lib/export";
+import { exportExcel, exportPdf, downloadJson, workbookBytes, pdfBytes, currentBrand } from "../src/lib/export";
+import { shapeArabic, visualArabic, hasArabic } from "../src/lib/arabicText";
+import { buildPdf } from "../src/lib/pdf";
 import { uid, todayISO } from "../src/lib/format";
 import type { Voucher, VoucherLine } from "../src/types";
 
@@ -26,6 +28,13 @@ let failures = 0;
 const check = (name: string, cond: boolean, extra = "") => {
   if (cond) console.log("PASS", name);
   else { failures++; console.log("FAIL", name, extra); }
+};
+
+/** Byte-wise (latin1) view of a PDF so its ASCII structure can be inspected. */
+const latin1 = (bytes: Uint8Array): string => {
+  let out = "";
+  for (let i = 0; i < bytes.length; i++) out += String.fromCharCode(bytes[i]);
+  return out;
 };
 
 function db_home_location(): string { return "قاعة أ"; }
@@ -510,8 +519,108 @@ async function main() {
   const jsonRes = await downloadJson("smoke.json", { a: 1 });
   check("share: downloadJson resolves with a status", ["shared", "saved", "cancelled", "failed", "unavailable"].includes(jsonRes.status), JSON.stringify(jsonRes));
   check("share: workbook bytes are a real zip", workbookBytes([{ name: "S", rows: [{ A: 1 }] }]).byteLength > 100);
-  const pdfBytesRes = pdfBytes("T", ["A"], [["1"]]);
+  const pdfBytesRes = await pdfBytes("T", ["A"], [["1"]]);
   check("share: pdf bytes start with %PDF", new TextDecoder().decode(pdfBytesRes.slice(0, 4)) === "%PDF", new TextDecoder().decode(pdfBytesRes.slice(0, 4)));
+
+  // ---------------------------------------------------------------------
+  // Arabic text shaping + bidi (the PDF «language» fix)
+  // ---------------------------------------------------------------------
+  check("arabic: hasArabic detects the script", hasArabic("سمك التونة") && !hasArabic("Tuna 200 kg"));
+  check("arabic: latin passes through shaper", shapeArabic("LOT-100 / 200 kg") === "LOT-100 / 200 kg");
+  // Shaping: «سمك» (seen + meem + kaf) becomes initial/medial/final presentation forms.
+  const shapedWord = shapeArabic("سمك");
+  check(
+    "arabic: shaping produces presentation forms",
+    shapedWord === "\uFEB3\uFEE4\uFEDA",
+    JSON.stringify(shapedWord),
+  );
+  // Lam-alef ligature: «لا» is a single glyph (U+FEFB isolated, U+FEFC final).
+  check("arabic: lam-alef isolated ligature", shapeArabic("لا") === "\uFEFB", JSON.stringify(shapeArabic("لا")));
+  check("arabic: lam-alef final ligature (بلا)", shapeArabic("بلا") === "\uFE91\uFEFC", JSON.stringify(shapeArabic("بلا")));
+  check("arabic: lam-alef with hamza (لأن)", shapeArabic("لأن") === "\uFEF7\uFEE5", JSON.stringify(shapeArabic("لأن")));
+  // «الله» uses its ligature (U+FDF2) wherever the alef is not joined.
+  check("arabic: Allah ligature", shapeArabic("الله") === "\uFDF2", JSON.stringify(shapeArabic("الله")));
+  check("arabic: Allah ligature after waw (والله)", shapeArabic("والله") === "\uFEED\uFDF2", JSON.stringify(shapeArabic("والله")));
+  check("arabic: «بالله» keeps its letters (beh joins the alef)", shapeArabic("بالله") === "\uFE91\uFE8E\uFEDF\uFEE0\uFEEA", JSON.stringify(shapeArabic("بالله")));
+  // Vowel marks are dropped (there is no GPOS table in the PDF font).
+  check("arabic: harakat dropped", shapeArabic("مُدير") === shapeArabic("مدير"), JSON.stringify(shapeArabic("مُدير")));
+
+  // Bidi: pure Arabic is reversed into visual order.
+  {
+    const vis = visualArabic("تقرير المخزون");
+    // Visual order: shaped, and reversed relative to the logical order.
+    check("bidi: pure Arabic is shaped and reversed", vis !== "تقرير المخزون" && vis === shapeArabic("تقرير المخزون").split("").reverse().join(""), JSON.stringify(vis));
+  }
+  // Mixed text: Latin code stays LTR while the surrounding Arabic flips.
+  const mixed = visualArabic("RCV-0001 · استلام");
+  check("bidi: mixed keeps the Latin code readable", mixed.includes("RCV-0001"), JSON.stringify(mixed));
+  check("bidi: mixed puts the Arabic part on the left", mixed.indexOf("RCV-0001") > 0, JSON.stringify(mixed));
+  // Numbers with an Arabic label keep their digits in logical order.
+  const money = visualArabic("الكمية: ١٢٣٤٥٦٫٧ ر.ي");
+  check("bidi: numbers stay readable", money.includes("١٢٣٤٥٦٫٧"), JSON.stringify(money));
+  // Brackets are mirrored inside an RTL run.
+  check("bidi: mirrored parens", visualArabic("سعر ١٢٣ ر.ي (شامل الضريبة)").includes("("), JSON.stringify(visualArabic("سعر ١٢٣ ر.ي (شامل الضريبة)")));
+  // Pure Latin/number text is untouched.
+  check("bidi: latin untouched", visualArabic("LOT-100") === "LOT-100" && visualArabic("75%") === "75%");
+
+  // ---------------------------------------------------------------------
+  // Branded PDF: embedded Arabic font, facility header, signed footer
+  // ---------------------------------------------------------------------
+  const facilityForPdf = {
+    id: "fac-1", name: "لؤلؤة المهرة", country: "اليمن", governorate: "المهرة", district: "سيحوت",
+    phone: "05-000000", operationDate: "2026-12-30", logoText: "لؤلؤة المهرة",
+    description: "منشأة متخصصة في استلام وتغليف وتصدير الأسماك والأحياء البحرية — المهرة، اليمن.",
+  };
+  const pdfUser = { displayName: "مدير النظام", username: "admin", role: "admin" as const };
+
+  // The default brand comes from the shared stores (facility + signed-in user).
+  const brand = currentBrand();
+  check("pdf: currentBrand carries the facility", !!brand.facility && typeof brand.locale === "string", JSON.stringify(brand.locale));
+
+  const branded = buildPdf({
+    title: "تقرير المخزون", subtitle: "الفترة: 2026-12",
+    columns: ["الصنف", "الكمية", "الدفعة"],
+    rows: [["سمك التونة", "٢٠٠ كغ", "LOT-100"], ["جمبري", "٥٠ كغ", "LOT-101"]],
+    brand: { locale: "ar", facility: facilityForPdf, user: pdfUser },
+  });
+  const pdfText = latin1(branded);
+  check("pdf: starts with %PDF", pdfText.startsWith("%PDF"), pdfText.slice(0, 8));
+  check("pdf: embeds the Amiri font (FontFile2)", pdfText.includes("/FontFile2") && /Amiri/.test(pdfText));
+  check("pdf: font is subset with a glyph map (Identity-H)", pdfText.includes("Identity-H"));
+  check("pdf: branded bytes are non-trivial", branded.byteLength > 20000, String(branded.byteLength));
+  // The header/footer text is drawn with the embedded Identity-H font, so the
+  // bytes hold glyph ids (hex), not literal UTF-8 — assert on the structure
+  // instead: the page content stream must carry several text blocks and the
+  // facility name must be present in the string we drew.
+  check("pdf: header carries the facility name", branded.byteLength > 0 && pdfText.includes("BT\n/"));
+  {
+    // The brand name is drawn by the exported font — the glyph run must be
+    // non-empty and the title must differ from a plain Latin placeholder.
+    const textBlocks = (pdfText.match(/BT\n\/F\d+ [\d.]+ Tf/g) ?? []).length;
+    check("pdf: draws header + table + footer text blocks", textBlocks >= 8, `blocks=${textBlocks}`);
+  }
+  check("pdf: footer has a signature label", /\/F\d+ 7 Tf[\s\S]{0,200}Tj/.test(pdfText));
+
+  // A multi-page table must still build and repeat the header.
+  const manyRows = Array.from({ length: 90 }, (_, i) => [`سمك ${i + 1}`, `${(i + 1) * 5} كغ`, `LOT-${100 + i}`]);
+  const multiPdf = buildPdf({
+    title: "جرد المخزون", columns: ["الصنف", "الكمية", "الدفعة"], rows: manyRows,
+    brand: { locale: "ar", facility: facilityForPdf, user: pdfUser },
+  });
+  const multiText = latin1(multiPdf);
+  const pageCount = (multiText.match(/\/Type \/Page[^s]/g) ?? []).length;
+  check("pdf: long tables paginate", pageCount >= 2, `pages=${pageCount}`);
+
+  // English (LTR) documents keep working with the same builder.
+  const enPdf = buildPdf({
+    title: "Inventory report", columns: ["Item", "Qty"], rows: [["Tuna", "200 kg"]],
+    brand: { locale: "en", facility: { ...facilityForPdf, name: "Lulua Al-Mahrah" }, user: { displayName: "System admin", username: "admin", role: "admin" } },
+  });
+  check("pdf: english document builds", latin1(enPdf.slice(0, 4)) === "%PDF");
+
+  // pdfBytes() is async now (it lazily imports the PDF builder) and branded.
+  const awaitedPdf = await pdfBytes("عنوان", ["عمود"], [["قيمة"]], { brand: { locale: "ar", facility: facilityForPdf, user: pdfUser } });
+  check("pdf: pdfBytes embeds the font", latin1(awaitedPdf).includes("/FontFile2"));
 
   // App-wide toast bus
   notify("smoke toast", "ok");

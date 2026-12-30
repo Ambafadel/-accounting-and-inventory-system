@@ -1,7 +1,7 @@
 // Arabic strings (default). Keys mirror en.ts. RTL is driven by <html dir="rtl">.
 export const ar: Record<string, string> = {
   appName: "لؤلؤة المهرة",
-  version: "الإصدار 1.2.0",
+  version: "الإصدار 1.3.0",
   login: "تسجيل الدخول",
   pin: "الرقم السري",
   enterPin: "أدخل الرقم السري",
@@ -344,4 +344,10 @@ export const ar: Record<string, string> = {
   entry_autoLinkDone: "تم ربط {n} سطر استلام غير مغلّف",
   entry_autoLinkNone: "لا توجد استلامات غير مغلّفة مطابقة",
   entry_unpackedRemaining: "المتبقي غير المغلف",
+  pdf_signature: "التوقيع",
+  pdf_printedBy: "طُبع بواسطة",
+  pdf_printedAt: "تاريخ الطباعة",
+  pdf_page: "صفحة",
+  pdf_of: "من",
+  pdf_report: "تقرير",
 };

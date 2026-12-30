@@ -349,7 +349,29 @@ try {
   console.log("FAIL new-ui block threw:", e?.message ?? e);
 }
 
-check("no runtime console errors", errors.length === 0, errors.slice(0, 5).join(" | "));
+// ---------------------------------------------------------------------------
+// Branded PDFs from the real app context: facility + signed-in user come from
+// the shared stores, and the document embeds the Arabic font.
+// ---------------------------------------------------------------------------
+try {
+  const { currentBrand, pdfBytes } = await import("../src/lib/export");
+  const { useData } = await import("../src/store/data");
+  await useData.getState().load();
+  const brand = currentBrand();
+  check("PDF brand: facility from the store", brand.facility?.name === "لؤلؤة المهرة", JSON.stringify(brand.facility?.name));
+  check("PDF brand: description from the store", (brand.facility?.description ?? "").includes("منشأة متخصصة"), brand.facility?.description ?? "");
+  check("PDF brand: signed-in user from the session", !!brand.user && brand.user.username === "admin", JSON.stringify(brand.user?.username ?? null));
+
+  const bytes = await pdfBytes("ملخص المخزون", ["الصنف", "الكمية"], [["سمك التونة", "٢٠٠ كغ"]], { brand });
+  let raw = "";
+  for (let i = 0; i < bytes.length; i++) raw += String.fromCharCode(bytes[i]);
+  check("PDF brand: builds in the app context and embeds Amiri", raw.startsWith("%PDF") && raw.includes("/FontFile2") && /Amiri/.test(raw), `len=${bytes.length}`);
+} catch (e: any) {
+  failures++;
+  console.log("FAIL branded-pdf block threw:", e?.message ?? e);
+}
+
+check("no console errors", errors.length === 0, errors.slice(0, 5).join(" | "));
 
 console.log(failures === 0 ? "\nALL RENDER TESTS PASSED" : `\n${failures} RENDER FAILURE(S)`);
 process.exit(failures === 0 ? 0 : 1);

@@ -1,7 +1,7 @@
 // English strings (LTR). Mirrors ar.ts.
 export const en: Record<string, string> = {
   appName: "Lulua Al-Mahrah",
-  version: "v1.2.0",
+  version: "v1.3.0",
   login: "Login",
   pin: "PIN",
   enterPin: "Enter your PIN",
@@ -344,4 +344,10 @@ export const en: Record<string, string> = {
   entry_autoLinkDone: "Linked {n} unpacked receipt line(s)",
   entry_autoLinkNone: "No matching unpacked receipts",
   entry_unpackedRemaining: "Unpacked remaining",
+  pdf_signature: "Signature",
+  pdf_printedBy: "Printed by",
+  pdf_printedAt: "Printed at",
+  pdf_page: "Page",
+  pdf_of: "of",
+  pdf_report: "Report",
 };

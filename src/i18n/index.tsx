@@ -60,3 +60,18 @@ export function useI18n(): I18nCtx {
   if (!c) throw new Error("useI18n must be used within I18nProvider");
   return c;
 }
+
+/**
+ * Translate outside React (PDF/Excel exporters, domain code, tests).
+ * Uses the session store's current locale, falling back to Arabic.
+ */
+export function translate(key: string, locale: Locale | undefined, vars?: Record<string, string | number>): string {
+  const l = locale ?? useSession.getState().locale ?? "ar";
+  let str = dicts[l][key] ?? dicts.en[key] ?? key;
+  if (vars) {
+    for (const [k, v] of Object.entries(vars)) {
+      str = str.replace(new RegExp(`\\{${k}\\}`, "g"), String(v));
+    }
+  }
+  return str;
+}

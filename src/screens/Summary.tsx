@@ -103,7 +103,13 @@ export default function Summary() {
             {t("summary_onlyWithStock")}
           </label>
           <Btn variant="teal" icon={<IconExcel />} onClick={async () => reportOutcome(await exportExcel("summary.xlsx", [{ name: "Summary", rows: excelRows }]))}>Excel</Btn>
-          <Btn variant="ghost" icon={<IconPdf />} onClick={async () => reportOutcome(await exportPdf("summary.pdf", t("summary_title"), Object.keys(excelRows[0] ?? { Item: "" }), excelRows.map((r) => Object.values(r))))}>PDF</Btn>
+          <Btn variant="ghost" icon={<IconPdf />} onClick={async () => reportOutcome(await exportPdf(
+            "summary.pdf",
+            t("summary_title"),
+            Object.keys(excelRows[0] ?? { Item: "" }),
+            excelRows.map((r) => Object.values(r)),
+            { subtitle: filterCount > 0 ? `${t("filter_active")}: ${num(filterCount, locale)}` : undefined },
+          ))}>PDF</Btn>
           <ShareButton
             label={t("share_summary")}
             action={async () => exportExcel(`summary-${new Date().toISOString().slice(0, 10)}.xlsx`, [{ name: "Summary", rows: excelRows }], { title: t("summary_title") })}
