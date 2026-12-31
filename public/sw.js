@@ -9,7 +9,7 @@
  *    «تحديث الآن» banner and only then posts SKIP_WAITING. Activating cleans
  *    stale caches. Bump CACHE_VERSION whenever the caching strategy changes.
  */
-const CACHE_VERSION = "v2";
+const CACHE_VERSION = "v5";
 const CACHE = `lulua-shell-${CACHE_VERSION}`;
 const SHELL = ["/", "/index.html", "/manifest.webmanifest", "/icon.svg", "/icon-192.png", "/icon-512.png"];
 

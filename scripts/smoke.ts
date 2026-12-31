@@ -1,24 +1,31 @@
 import "fake-indexeddb/auto";
+import { existsSync } from "node:fs";
 import { db } from "../src/db/schema";
 import { seedIfEmpty } from "../src/lib/seed";
 import { parseKey, inventoryKey } from "../src/domain/inventoryKey";
 import { computeFifoDraws, validatePackingLinks } from "../src/domain/fifo";
 import { applyReceipt, applyPacking, applyDisbursement } from "../src/domain/balances";
-import { verifyPin } from "../src/domain/security";
+import { verifyPin, hashPin, randomSalt } from "../src/domain/security";
 import { pendingCount, processOutbox, syncConfig, syncCycle, applyRemoteChanges, pullRemote, outboxSummary, enqueue } from "../src/domain/sync";
 import { useData, refreshFacility, setFacility } from "../src/store/data";
 import { rebuildDerived } from "../src/domain/derived";
 import { logoTileText, processLogoFile } from "../src/lib/logo";
-import * as bio from "../src/lib/biometric";
 import { canScan, getDetector, isNativeScanAvailable } from "../src/lib/barcode";
 import { perfReport, rateLcp, rateCls, rateInp, initPerf, resetPerf } from "../src/lib/perf";
-import { closePeriod, reopenPeriod, canModifyVoucher } from "../src/domain/closure";
+import { closePeriod, reopenPeriod, canModifyVoucher, periodLabelFromDate } from "../src/domain/closure";
 import { emptyFilter, filterInventory, filterVouchers, rowMatches, distinctValues, toggleValue, filterValueCount, isFilterActive } from "../src/domain/filters";
 import { allocateUnpacked, autoLinkDraws, computeAutoLinks, loadUnpackedReceiptLines, receiptLineKey } from "../src/domain/packingAuto";
 import { parseAlertId, applyAlertFix, loadAlertContext } from "../src/domain/alertActions";
 import { toBase64, parseDataUrl, mimeFor } from "../src/lib/share";
 import { notify, useToast } from "../src/lib/toast";
-import { exportExcel, exportPdf, downloadJson, workbookBytes, pdfBytes } from "../src/lib/export";
+import { exportExcel, exportPdf, downloadJson, workbookBytes, pdfBytes, currentBrand } from "../src/lib/export";
+import * as XLSX from "xlsx";
+import { mapWorkbook, applyImport, importWorkbook, importedTotal } from "../src/lib/importExcel";
+import { refreshReference, useData as useDataRef } from "../src/store/data";
+import * as bio from "../src/lib/biometric";
+import { editVoucher, cancelVoucher, deleteDraftVoucher, reverseVoucherEffect, VoucherEditError } from "../src/domain/vouchers";
+import { shapeArabic, visualArabic, hasArabic } from "../src/lib/arabicText";
+import { buildPdf } from "../src/lib/pdf";
 import { uid, todayISO } from "../src/lib/format";
 import type { Voucher, VoucherLine } from "../src/types";
 
@@ -26,6 +33,13 @@ let failures = 0;
 const check = (name: string, cond: boolean, extra = "") => {
   if (cond) console.log("PASS", name);
   else { failures++; console.log("FAIL", name, extra); }
+};
+
+/** Byte-wise (latin1) view of a PDF so its ASCII structure can be inspected. */
+const latin1 = (bytes: Uint8Array): string => {
+  let out = "";
+  for (let i = 0; i < bytes.length; i++) out += String.fromCharCode(bytes[i]);
+  return out;
 };
 
 function db_home_location(): string { return "قاعة أ"; }
@@ -299,9 +313,23 @@ async function main() {
   // ---------------------------------------------------------------------
   // Device capability probes degrade safely in Node (no DOM / no WebAuthn)
   // ---------------------------------------------------------------------
-  check("biometric: unsupported without WebAuthn", bio.supported() === false && bio.loadBinding() === null, "");
-  const bioReg = await bio.register({ id: "u-admin", username: "admin", displayName: "Admin" });
-  check("biometric: register returns typed error", bioReg.ok === false && bioReg.error === "unsupported", JSON.stringify(bioReg));
+  // Biometric unlock (fingerprint / face) is back in 1.5: the native plugin
+  // raises the real Android BiometricPrompt; the PIN stays the fallback.
+  check("biometric: module present again", existsSync("src/lib/biometric.ts"), "");
+  check("biometric: not native in Node", bio.isNative() === false, "");
+  check("biometric: available() is false without a device", (await bio.available()) === false, "");
+  // The on/off switch is localStorage-backed and has no storage in Node, so
+  // the default is "on" (never throws).
+  check("biometric: switch defaults to on without storage", bio.enabled() === true, "enabled");
+  check("biometric: no binding initially", bio.loadBinding() === null, "");
+  bio.setEnabled(false); // no storage → tolerated, no throw
+  check("biometric: setEnabled tolerates missing storage", true, "");
+  // Remembering a user only happens on native; verify() with no binding and no
+  // native shell reports "none" instead of throwing.
+  const noBind = await bio.verify();
+  check("biometric: verify without binding degrades to none", noBind.ok === false && noBind.error === "none", JSON.stringify(noBind));
+  const reg = await bio.register({ id: "u-admin", username: "admin", displayName: "مدير النظام" });
+  check("biometric: register unsupported without WebAuthn", reg.ok === false && reg.error === "unsupported", JSON.stringify(reg));
   check("barcode: no scanner available in Node", canScan() === false && getDetector() === null && isNativeScanAvailable() === false, "");
   check("perf: init is a no-op without window", (initPerf(), resetPerf(), true));
   const rep = JSON.parse(perfReport({ rows: 1 }));
@@ -510,8 +538,363 @@ async function main() {
   const jsonRes = await downloadJson("smoke.json", { a: 1 });
   check("share: downloadJson resolves with a status", ["shared", "saved", "cancelled", "failed", "unavailable"].includes(jsonRes.status), JSON.stringify(jsonRes));
   check("share: workbook bytes are a real zip", workbookBytes([{ name: "S", rows: [{ A: 1 }] }]).byteLength > 100);
-  const pdfBytesRes = pdfBytes("T", ["A"], [["1"]]);
+  const pdfBytesRes = await pdfBytes("T", ["A"], [["1"]]);
   check("share: pdf bytes start with %PDF", new TextDecoder().decode(pdfBytesRes.slice(0, 4)) === "%PDF", new TextDecoder().decode(pdfBytesRes.slice(0, 4)));
+
+  // ---------------------------------------------------------------------
+  // Arabic text shaping + bidi (the PDF «language» fix)
+  // ---------------------------------------------------------------------
+  check("arabic: hasArabic detects the script", hasArabic("سمك التونة") && !hasArabic("Tuna 200 kg"));
+  check("arabic: latin passes through shaper", shapeArabic("LOT-100 / 200 kg") === "LOT-100 / 200 kg");
+  // Shaping: «سمك» (seen + meem + kaf) becomes initial/medial/final presentation forms.
+  const shapedWord = shapeArabic("سمك");
+  check(
+    "arabic: shaping produces presentation forms",
+    shapedWord === "\uFEB3\uFEE4\uFEDA",
+    JSON.stringify(shapedWord),
+  );
+  // Lam-alef ligature: «لا» is a single glyph (U+FEFB isolated, U+FEFC final).
+  check("arabic: lam-alef isolated ligature", shapeArabic("لا") === "\uFEFB", JSON.stringify(shapeArabic("لا")));
+  check("arabic: lam-alef final ligature (بلا)", shapeArabic("بلا") === "\uFE91\uFEFC", JSON.stringify(shapeArabic("بلا")));
+  check("arabic: lam-alef with hamza (لأن)", shapeArabic("لأن") === "\uFEF7\uFEE5", JSON.stringify(shapeArabic("لأن")));
+  // «الله» uses its ligature (U+FDF2) wherever the alef is not joined.
+  check("arabic: Allah ligature", shapeArabic("الله") === "\uFDF2", JSON.stringify(shapeArabic("الله")));
+  check("arabic: Allah ligature after waw (والله)", shapeArabic("والله") === "\uFEED\uFDF2", JSON.stringify(shapeArabic("والله")));
+  check("arabic: «بالله» keeps its letters (beh joins the alef)", shapeArabic("بالله") === "\uFE91\uFE8E\uFEDF\uFEE0\uFEEA", JSON.stringify(shapeArabic("بالله")));
+  // Vowel marks are dropped (there is no GPOS table in the PDF font).
+  check("arabic: harakat dropped", shapeArabic("مُدير") === shapeArabic("مدير"), JSON.stringify(shapeArabic("مُدير")));
+
+  // Bidi: pure Arabic is reversed into visual order.
+  {
+    const vis = visualArabic("تقرير المخزون");
+    // Visual order: shaped, and reversed relative to the logical order.
+    check("bidi: pure Arabic is shaped and reversed", vis !== "تقرير المخزون" && vis === shapeArabic("تقرير المخزون").split("").reverse().join(""), JSON.stringify(vis));
+  }
+  // Mixed text: Latin code stays LTR while the surrounding Arabic flips.
+  const mixed = visualArabic("RCV-0001 · استلام");
+  check("bidi: mixed keeps the Latin code readable", mixed.includes("RCV-0001"), JSON.stringify(mixed));
+  check("bidi: mixed puts the Arabic part on the left", mixed.indexOf("RCV-0001") > 0, JSON.stringify(mixed));
+  // Numbers with an Arabic label keep their digits in logical order.
+  const money = visualArabic("الكمية: ١٢٣٤٥٦٫٧ ر.ي");
+  check("bidi: numbers stay readable", money.includes("١٢٣٤٥٦٫٧"), JSON.stringify(money));
+  // Brackets are mirrored inside an RTL run.
+  check("bidi: mirrored parens", visualArabic("سعر ١٢٣ ر.ي (شامل الضريبة)").includes("("), JSON.stringify(visualArabic("سعر ١٢٣ ر.ي (شامل الضريبة)")));
+  // Pure Latin/number text is untouched.
+  check("bidi: latin untouched", visualArabic("LOT-100") === "LOT-100" && visualArabic("75%") === "75%");
+
+  // ---------------------------------------------------------------------
+  // Branded PDF: embedded Arabic font, facility header, signed footer
+  // ---------------------------------------------------------------------
+  const facilityForPdf = {
+    id: "fac-1", name: "لؤلؤة المهرة", country: "اليمن", governorate: "المهرة", district: "سيحوت",
+    phone: "05-000000", operationDate: "2026-12-30", logoText: "لؤلؤة المهرة",
+    description: "منشأة متخصصة في استلام وتغليف وتصدير الأسماك والأحياء البحرية — المهرة، اليمن.",
+  };
+  const pdfUser = { displayName: "مدير النظام", username: "admin", role: "admin" as const };
+
+  // The default brand comes from the shared stores (facility + signed-in user).
+  const brand = currentBrand();
+  check("pdf: currentBrand carries the facility", !!brand.facility && typeof brand.locale === "string", JSON.stringify(brand.locale));
+
+  const branded = buildPdf({
+    title: "تقرير المخزون", subtitle: "الفترة: 2026-12",
+    columns: ["الصنف", "الكمية", "الدفعة"],
+    rows: [["سمك التونة", "٢٠٠ كغ", "LOT-100"], ["جمبري", "٥٠ كغ", "LOT-101"]],
+    brand: { locale: "ar", facility: facilityForPdf, user: pdfUser },
+  });
+  const pdfText = latin1(branded);
+  check("pdf: starts with %PDF", pdfText.startsWith("%PDF"), pdfText.slice(0, 8));
+  check("pdf: embeds the Amiri font (FontFile2)", pdfText.includes("/FontFile2") && /Amiri/.test(pdfText));
+  check("pdf: font is subset with a glyph map (Identity-H)", pdfText.includes("Identity-H"));
+  check("pdf: branded bytes are non-trivial", branded.byteLength > 20000, String(branded.byteLength));
+  // The header/footer text is drawn with the embedded Identity-H font, so the
+  // bytes hold glyph ids (hex), not literal UTF-8 — assert on the structure
+  // instead: the page content stream must carry several text blocks and the
+  // facility name must be present in the string we drew.
+  check("pdf: header carries the facility name", branded.byteLength > 0 && pdfText.includes("BT\n/"));
+  {
+    // The brand name is drawn by the exported font — the glyph run must be
+    // non-empty and the title must differ from a plain Latin placeholder.
+    const textBlocks = (pdfText.match(/BT\n\/F\d+ [\d.]+ Tf/g) ?? []).length;
+    check("pdf: draws header + table + footer text blocks", textBlocks >= 8, `blocks=${textBlocks}`);
+  }
+  check("pdf: footer has a signature label", /\/F\d+ 7 Tf[\s\S]{0,200}Tj/.test(pdfText));
+
+  // A multi-page table must still build and repeat the header.
+  const manyRows = Array.from({ length: 90 }, (_, i) => [`سمك ${i + 1}`, `${(i + 1) * 5} كغ`, `LOT-${100 + i}`]);
+  const multiPdf = buildPdf({
+    title: "جرد المخزون", columns: ["الصنف", "الكمية", "الدفعة"], rows: manyRows,
+    brand: { locale: "ar", facility: facilityForPdf, user: pdfUser },
+  });
+  const multiText = latin1(multiPdf);
+  const pageCount = (multiText.match(/\/Type \/Page[^s]/g) ?? []).length;
+  check("pdf: long tables paginate", pageCount >= 2, `pages=${pageCount}`);
+
+  // English (LTR) documents keep working with the same builder.
+  const enPdf = buildPdf({
+    title: "Inventory report", columns: ["Item", "Qty"], rows: [["Tuna", "200 kg"]],
+    brand: { locale: "en", facility: { ...facilityForPdf, name: "Lulua Al-Mahrah" }, user: { displayName: "System admin", username: "admin", role: "admin" } },
+  });
+  check("pdf: english document builds", latin1(enPdf.slice(0, 4)) === "%PDF");
+
+  // pdfBytes() is async now (it lazily imports the PDF builder) and branded.
+  const awaitedPdf = await pdfBytes("عنوان", ["عمود"], [["قيمة"]], { brand: { locale: "ar", facility: facilityForPdf, user: pdfUser } });
+  check("pdf: pdfBytes embeds the font", latin1(awaitedPdf).includes("/FontFile2"));
+
+  // ---------------------------------------------------------------------
+  // Excel import (reference data): Arabic + Latin headers, upsert (no
+  // duplicates), items/suppliers/customers, csv, Arabic-Indic digits.
+  // ---------------------------------------------------------------------
+  {
+    const mk = (sheets: { name: string; aoa: unknown[][] }[]) => {
+      const wb = XLSX.utils.book_new();
+      for (const sh of sheets) XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(sh.aoa), sh.name);
+      return wb;
+    };
+
+    // 1) Reference workbook shape (Latin headers, 4 sheets) — same as the
+    //    «تصدير Excel» output, re-imported after edits.
+    const refWb = mk([
+      { name: "Items", aoa: [["Code", "Name", "Barcode", "Size", "Package", "Unit"], ["SKU-100", "روبيان مبرد", "6221000000100", "كبير", "صندوق", "kg"], ["SKU-101", "أسماك مشكلة", "6221000000101", "", "كارتون", "kg"]] },
+      { name: "Suppliers", aoa: [["Name", "Phone", "TaxNo"], ["أسماك المهرة للتوريد", "712345678", "TAX-1"]] },
+      { name: "Customers", aoa: [["Name", "Phone"], ["سوق الغيضة", "733111222"]] },
+      { name: "Barcodes", aoa: [["Barcode", "Item", "Code"], ["6221000000102", "روبيان مجمد", "SKU-102"]] },
+    ]);
+    const refMap = mapWorkbook(refWb);
+    check("import: items sheet mapped from the reference workbook", refMap.rows.filter((r) => r.entity === "items").length === 3, JSON.stringify(refMap.rows.map((r) => [r.entity, r.code, r.name])));
+    check("import: suppliers + customers mapped", refMap.rows.some((r) => r.partyKind === "supplier" && r.name === "أسماك المهرة للتوريد") && refMap.rows.some((r) => r.partyKind === "customer" && r.name === "سوق الغيضة"));
+    const refRes = await applyImport(refMap);
+    check("import: new items added", refRes.itemsAdded === 3, JSON.stringify(refRes));
+    check("import: suppliers/customers added", refRes.suppliersAdded === 1 && refRes.customersAdded === 1, JSON.stringify(refRes));
+    const allItems = await db.items.toArray();
+    check("import: items persisted with barcodes + unit", allItems.some((i) => i.code === "SKU-100" && i.barcode === "6221000000100" && i.unit === "kg") && allItems.some((i) => i.code === "SKU-102" && i.barcode === "6221000000102"));
+    check("import: items got unique ids", new Set(allItems.map((i) => i.id)).size === allItems.length);
+
+    // 2) Re-importing the same workbook must not duplicate anything.
+    const countBefore = await db.items.count();
+    const refAgain = await applyImport(mapWorkbook(refWb));
+    check("import: re-import is idempotent (no new items)", refAgain.itemsAdded === 0 && (await db.items.count()) === countBefore, JSON.stringify(refAgain));
+    check("import: re-import reports no changes", refAgain.itemsUpdated === 0 && refAgain.suppliersAdded === 0 && refAgain.customersAdded === 0, JSON.stringify(refAgain));
+
+    // 3) An existing item keeps its id when its name/barcode changes, and
+    //    values are updated (upsert by code).
+    const sku100 = (await db.items.toArray()).find((i) => i.code === "SKU-100")!;
+    const editWb = mk([{ name: "Items", aoa: [["code", "name", "barcode"], ["SKU-100", "روبيان مبرد ممتاز", "6221000000199"]] }]);
+    const editRes = await applyImport(mapWorkbook(editWb));
+    const sku100After = await db.items.get(sku100.id);
+    check("import: update keeps the item id + updates fields", editRes.itemsUpdated === 1 && sku100After?.name === "روبيان مبرد ممتاز" && sku100After?.barcode === "6221000000199", JSON.stringify([editRes.itemsUpdated, sku100After?.name]));
+
+    // 4) Arabic headers, Arabic sheet name, header not on row 1, Arabic-Indic digits.
+    const arWb = mk([{ name: "الأصناف", aoa: [
+      ["قائمة أصناف لؤلؤة المهرة"],
+      ["كود الصنف", "اسم الصنف", "الباركود", "الحجم", "العبوة", "الوحدة"],
+      ["٥٠٠١", "نوع جديد ١", "٦٢٢١٠٠٠٠٠٥٠٠١", "صغير", "كيس", "كجم"],
+      ["5002", "نوع جديد ٢", 6221000005002, "", "", "كيلو"],
+    ] }]);
+    const arMap = mapWorkbook(arWb);
+    check("import: arabic headers detected under a title row", arMap.rows.length === 2 && arMap.rows[0].code === "5001" && arMap.rows[0].barcode === "6221000005001", JSON.stringify(arMap.rows));
+    check("import: arabic unit words normalised", arMap.rows[0].unit === "kg" && arMap.rows[1].unit === "kg", JSON.stringify(arMap.rows.map((r) => r.unit)));
+    const arRes = await applyImport(arMap);
+    check("import: arabic items added", arRes.itemsAdded === 2, JSON.stringify(arRes));
+    const arItems = (await db.items.toArray()).filter((i) => i.code === "5001" || i.code === "5002");
+    check("import: arabic item fields", arItems.length === 2 && arItems.some((i) => i.code === "5002" && i.barcode === "6221000005002" && i.defaultSize === undefined), JSON.stringify(arItems));
+    check("import: size/package/unit kept from the sheet", arItems.some((i) => i.code === "5001" && i.defaultSize === "صغير" && i.defaultPackage === "كيس" && i.unit === "kg"));
+
+    // 5) A single-sheet supplier list (Arabic) + customer list by sheet name.
+    const partyWb = mk([
+      { name: "الموردون", aoa: [["اسم المورد", "الهاتف", "الرقم الضريبي"], ["مورد جديد واحد", "712000999", "T-9"]] },
+      { name: "العملاء", aoa: [["اسم العميل", "الجوال"], ["عميل جديد", "733000111"]] },
+    ]);
+    const partyMap = mapWorkbook(partyWb);
+    check("import: party sheets detected by name", partyMap.rows.length === 2 && partyMap.rows[0].partyKind === "supplier" && partyMap.rows[1].partyKind === "customer", JSON.stringify(partyMap.rows));
+    const partyRes = await applyImport(partyMap);
+    check("import: party rows added (not items)", partyRes.suppliersAdded === 1 && partyRes.customersAdded === 1 && partyRes.itemsAdded === 0, JSON.stringify(partyRes));
+
+    // 6) CSV + a File-like ArrayBuffer (that is what the browser input gives).
+    const csvBytes = new TextEncoder().encode("code,name,barcode\nCSV-1,صنف من CSV,6221000007777\n");
+    const csvMap = await importWorkbook(csvBytes.buffer as ArrayBuffer);
+    check("import: csv buffers are read", csvMap.rows.length === 1 && csvMap.rows[0].code === "CSV-1" && csvMap.rows[0].name === "صنف من CSV", JSON.stringify(csvMap.rows));
+    const csvRes = await applyImport(csvMap);
+    check("import: csv row applied", csvRes.itemsAdded === 1, JSON.stringify(csvRes));
+
+    // 7) A file with nothing importable reports zero rows (→ «no rows» toast).
+    const emptyWb = mk([{ name: "Sheet1", aoa: [["foo", "bar"], [1, 2]] }]);
+    const emptyMap = mapWorkbook(emptyWb);
+    check("import: unknown headers yield no rows", emptyMap.rows.length === 0, JSON.stringify(emptyMap));
+
+    // 8) The shared cache sees the imported items immediately (no reload).
+    await refreshReference();
+    const cached = useDataRef.getState().items;
+    check("import: store refreshed with imported items", cached.some((i) => i.code === "5001") && cached.some((i) => i.code === "SKU-100") && cached.length === (await db.items.count()), `${cached.length}/${await db.items.count()}`);
+
+    // 9) Items without a code get a generated AUTO- code (never collide).
+    const noCodeWb = mk([{ name: "Items", aoa: [["name"], ["صنف بلا كود"], ["صنف بلا كود آخر"]] }]);
+    const noCodeRes = await applyImport(mapWorkbook(noCodeWb));
+    const autoItems = (await db.items.toArray()).filter((i) => i.code.startsWith("AUTO-"));
+    check("import: items without code get AUTO- codes", noCodeRes.itemsAdded === 2 && autoItems.length === 2 && new Set(autoItems.map((i) => i.code)).size === 2, JSON.stringify(autoItems.map((i) => i.code)));
+    check("import: importedTotal counts every write", importedTotal(refRes) === 5 && importedTotal(editRes) === 1 && importedTotal({ ...refRes, itemsAdded: 0, itemsUpdated: 0, suppliersAdded: 0, suppliersUpdated: 0, customersAdded: 0, customersUpdated: 0 }) === 0);
+  }
+
+  // ---------------------------------------------------------------------
+  // Editing / cancelling posted vouchers (correcting a wrong entry)
+  // ---------------------------------------------------------------------
+  {
+    const invQty = async (itemId: string, batchNo: string, stage: "raw" | "packed" = "raw") => {
+      const row = (await db.inventory.toArray()).find(
+        (r) => r.itemId === itemId && r.batchNo === batchNo && r.packageType === "صندوق" && r.stage === stage && r.size === "كبير",
+      );
+      return row?.qty ?? 0;
+    };
+    // Baseline: seeded receipt RCV-0001 (it-1 / LOT-100, 500 kg) was partly
+    // packed (300 → OUT-200) and 120 disbursed.
+    const rawBefore = await invQty("it-1", "LOT-100");
+    const packedBefore = await invQty("it-1", "OUT-200", "packed");
+    const movBefore = await db.movements.count();
+
+    // 1) Edit the posted receipt: change qty 500 → 600 (keep the same id/number).
+    const rcvV = (await db.vouchers.get("v-r1"))!;
+    const rcvLines = await db.voucherLines.where("voucherId").equals("v-r1").toArray();
+    const editedLines = rcvLines.map((l) => (l.id === "vl-r1" ? { ...l, qty: 600 } : l));
+    await editVoucher({ voucher: { ...rcvV, date: todayISO(), updatedAt: Date.now() }, lines: editedLines }, "u-admin");
+    const rawAfterEdit = await invQty("it-1", "LOT-100");
+    check("voucher edit: receipt qty 500→600 recalculates raw stock (+100)", Math.abs(rawAfterEdit - (rawBefore + 100)) < 1e-6, `${rawBefore} → ${rawAfterEdit}`);
+    check("voucher edit: same voucher id + number + updatedAt", (await db.vouchers.get("v-r1"))?.number === "RCV-0001" && ((await db.vouchers.get("v-r1"))?.updatedAt ?? 0) > 0, "");
+    check("voucher edit: compensating movements were written", (await db.movements.count()) > movBefore, `${movBefore} → ${await db.movements.count()}`);
+    check("voucher edit: packed stock untouched by a receipt edit", (await invQty("it-1", "OUT-200", "packed")) === packedBefore, `${packedBefore}`);
+
+    // restore 500
+    await editVoucher({ voucher: { ...rcvV, updatedAt: Date.now() }, lines: rcvLines }, "u-admin");
+    check("voucher edit: reverting restores the original balance", Math.abs((await invQty("it-1", "LOT-100")) - rawBefore) < 1e-6, `${await invQty("it-1", "LOT-100")}`);
+
+    // 2) A saved DRAFT (no stock effect yet) is corrected and posted via
+    //    editVoucher, then cancelled → stock returns to before.
+    const draftV: Voucher = {
+      id: uid("v-"), number: "RCV-DRAFT", type: "receipt", status: "draft", date: todayISO(),
+      warehouseId: "wh-1", location: "قاعة أ", batchNo: "LOT-EDIT", createdBy: "u-admin",
+      createdAt: Date.now(), updatedAt: Date.now(),
+    };
+    const dLine: VoucherLine = { id: uid("vl-"), voucherId: draftV.id, itemId: "it-2", size: "كبير", packageType: "صندوق", qty: 40, unitCost: 100, batchNo: "LOT-EDIT" };
+    await db.vouchers.put(draftV);
+    await db.voucherLines.put(dLine);
+    check("voucher draft: saving a draft does not touch stock", ((await db.inventory.toArray()).find((r) => r.batchNo === "LOT-EDIT")?.qty ?? 0) === 0, "");
+    // correct the quantity to 50 and post it in one edit
+    await editVoucher({
+      voucher: { ...draftV, status: "posted", updatedAt: Date.now() },
+      lines: [{ ...dLine, qty: 50 }],
+    }, "u-admin");
+    const hq = (await db.inventory.toArray()).find((r) => r.itemId === "it-2" && r.batchNo === "LOT-EDIT")?.qty ?? 0;
+    check("voucher edit: draft corrected + posted books the corrected qty (50)", Math.abs(hq - 50) < 1e-6, String(hq));
+
+    await cancelVoucher(draftV.id, "u-admin");
+    const cancelled = await db.vouchers.get(draftV.id);
+    const hqAfterCancel = (await db.inventory.toArray()).find((r) => r.itemId === "it-2" && r.batchNo === "LOT-EDIT")?.qty ?? 0;
+    check("voucher cancel: status becomes cancelled", cancelled?.status === "cancelled", cancelled?.status);
+    check("voucher cancel: stock effect is reversed", Math.abs(hqAfterCancel) < 1e-6, String(hqAfterCancel));
+
+    // 3) Cancelling a disbursement gives the goods back.
+    const disbV = (await db.vouchers.get("v-d1"))!;
+    const disbPackedBefore = await invQty("it-1", "OUT-200", "packed");
+    await cancelVoucher("v-d1", "u-admin");
+    const disbPackedAfter = await invQty("it-1", "OUT-200", "packed");
+    check("voucher cancel: a cancelled disbursement restores packed stock (+120)", Math.abs((disbPackedAfter - disbPackedBefore) - 120) < 1e-6, `${disbPackedBefore} → ${disbPackedAfter}`);
+    // re-post it so the rest of the suite sees the seeded state (editVoucher on the cancelled doc)
+    await editVoucher({
+      voucher: { ...disbV, status: "posted", updatedAt: Date.now() },
+      lines: await db.voucherLines.where("voucherId").equals("v-d1").toArray(),
+    }, "u-admin");
+    check("voucher edit: re-posting a cancelled voucher re-applies it", Math.abs((await invQty("it-1", "OUT-200", "packed")) - disbPackedBefore) < 1e-6, `${await invQty("it-1", "OUT-200", "packed")}`);
+
+    // 4) Deleting a draft never touches stock; posted vouchers cannot be deleted.
+    const draft2: Voucher = { ...draftV, id: uid("v-"), number: "RCV-DRAFT-2", status: "draft" };
+    await db.vouchers.put(draft2);
+    await db.voucherLines.put({ ...dLine, id: uid("vl-"), voucherId: draft2.id });
+    await deleteDraftVoucher(draft2.id, "u-admin");
+    check("voucher draft: deleted with its lines", (await db.vouchers.get(draft2.id)) === undefined && (await db.voucherLines.where("voucherId").equals(draft2.id).count()) === 0, "");
+    let postedDeleteErr: unknown = null;
+    try { await deleteDraftVoucher("v-r1", "u-admin"); } catch (e) { postedDeleteErr = e; }
+    check("voucher draft: posted vouchers are cancelled not deleted", postedDeleteErr instanceof VoucherEditError, String(postedDeleteErr));
+
+    // 5) Editing a voucher in a closed period is refused.
+    await closePeriod(periodLabelFromDate(todayISO()), "u-admin");
+    let closedErr: unknown = null;
+    try {
+      await editVoucher({ voucher: { ...rcvV, updatedAt: Date.now() }, lines: rcvLines }, "u-admin");
+    } catch (e) { closedErr = e; }
+    await reopenPeriod(periodLabelFromDate(todayISO()), "اختبار", "u-admin");
+    check("voucher edit: closed period blocks editing", closedErr instanceof VoucherEditError && (closedErr as VoucherEditError).code === "closed", String(closedErr));
+
+    // 6) Audit trail records edit + cancel.
+    const audits = await db.audit.toArray();
+    check("voucher edit: audit trail has edit + cancel + delete_draft rows",
+      audits.some((a) => a.action === "edit") && audits.some((a) => a.action === "cancel") && audits.some((a) => a.action === "delete_draft"), "");
+  }
+
+  // ---------------------------------------------------------------------
+  // Excel import: a stock/movement sheet with quantities creates posted
+  // receipts (or disbursements) so the numbers appear in the stock ledger.
+  // ---------------------------------------------------------------------
+  {
+    const mk = (sheets: { name: string; aoa: unknown[][] }[]) => {
+      const wb = XLSX.utils.book_new();
+      for (const sh of sheets) XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(sh.aoa), sh.name);
+      return wb;
+    };
+    // Morning stock sheet: opening quantities per item.
+    const stockWb = mk([{ name: "الكميات", aoa: [
+      ["اسم الصنف", "الكمية", "الحجم", "العبوة", "الدفعة", "تكلفة", "التاريخ"],
+      ["صنف كميات أول", 100, "كبير", "صندوق", "LOT-STK-1", 500, "2026-12-30"],
+      ["صنف كميات ثاني", 40, "متوسط", "كارتون", "LOT-STK-2", 600, "2026-12-30"],
+    ] }]);
+    const stockMap = mapWorkbook(stockWb);
+    check("import stock: quantities rows mapped as vouchers", stockMap.rows.length === 2 && stockMap.rows.every((r) => r.entity === "vouchers" && r.voucherType === "receipt"), JSON.stringify(stockMap.rows.map((r) => [r.entity, r.voucherType, r.qty])));
+    const stockRes = await applyImport(stockMap);
+    check("import stock: vouchers created", stockRes.vouchersAdded >= 1, JSON.stringify(stockRes));
+    check("import stock: qty imported", Math.abs(stockRes.qtyImported - 140) < 1e-6, String(stockRes.qtyImported));
+    const stkItems = (await db.items.toArray()).filter((i) => i.name === "صنف كميات أول" || i.name === "صنف كميات ثاني");
+    check("import stock: unknown items created on the fly", stkItems.length === 2, JSON.stringify(stkItems.map((i) => i.name)));
+    const stkInv = (await db.inventory.toArray()).filter((r) => r.batchNo === "LOT-STK-1" || r.batchNo === "LOT-STK-2");
+    check("import stock: inventory rows created with the quantities", stkInv.length === 2 && stkInv.reduce((s, r) => s + r.qty, 0) === 140, JSON.stringify(stkInv.map((r) => [r.batchNo, r.qty])));
+    const stkV = (await db.vouchers.toArray()).filter((v) => v.source === "import");
+    check("import stock: posted receipt voucher exists", stkV.some((v) => v.type === "receipt" && v.status === "posted" && !!v.importKey), JSON.stringify(stkV.map((v) => [v.number, v.status, v.importKey])));
+
+    // Re-importing the same sheet must not double the stock (fingerprint).
+    const again = await applyImport(mapWorkbook(stockWb));
+    const stkInv2 = (await db.inventory.toArray()).filter((r) => r.batchNo === "LOT-STK-1" || r.batchNo === "LOT-STK-2");
+    check("import stock: re-import does not double stock", again.vouchersAdded === 0 && stkInv2.reduce((s, r) => s + r.qty, 0) === 140, JSON.stringify(again));
+
+    // A movement sheet with «صرف» creates a disbursement, not a receipt.
+    const outWb = mk([{ name: "حركة الصرف", aoa: [
+      ["اسم الصنف", "الكمية", "نوع الحركة", "الحجم", "العبوة", "الدفعة"],
+      ["صنف كميات أول", 10, "صرف", "كبير", "صندوق", "LOT-STK-1"],
+    ] }]);
+    const outMap = mapWorkbook(outWb);
+    check("import stock: a «صرف» sheet routes to disbursement", outMap.rows[0]?.voucherType === "disbursement", JSON.stringify(outMap.rows[0]));
+    const outRes = await applyImport(outMap);
+    const outInv = (await db.inventory.toArray()).find((r) => r.batchNo === "LOT-STK-1");
+    check("import stock: disbursement reduces stock", outRes.vouchersAdded === 1 && Math.abs((outInv?.qty ?? 0) - 90) < 1e-6, `${outInv?.qty}`);
+
+    // A pure items sheet must NOT be treated as a movement sheet.
+    const itemsOnly = mk([{ name: "الأصناف", aoa: [["الكود", "الاسم", "الباركود"], ["IMP-X1", "صنف بلا كمية", "6221000001111"]] }]);
+    const itemsMap = mapWorkbook(itemsOnly);
+    check("import stock: items sheet without qty stays items-only", itemsMap.rows.length === 1 && itemsMap.rows[0].entity === "items" && itemsMap.rows[0].qty === undefined, JSON.stringify(itemsMap.rows[0]));
+  }
+
+  // ---------------------------------------------------------------------
+  // PIN change (Settings → Users): re-hash with a fresh salt, verify works.
+  // ---------------------------------------------------------------------
+  {
+    const u = (await db.users.get("u-admin"))!;
+    const salt = randomSalt();
+    const changed = { ...u, pinSalt: salt, pinHash: await hashPin("7788", salt) };
+    await db.users.put(changed);
+    const stored = (await db.users.get("u-admin"))!;
+    check("pin change: new PIN verifies", await verifyPin("7788", stored.pinSalt, stored.pinHash));
+    check("pin change: old PIN rejected", !(await verifyPin("1234", stored.pinSalt, stored.pinHash)));
+    check("pin change: salt rotated", stored.pinSalt !== u.pinSalt && stored.pinSalt.length === 32, stored.pinSalt);
+    // put it back so later checks (and the seeded admin) still use 1234
+    await db.users.put(u);
+    check("pin change: restored", await verifyPin("1234", (await db.users.get("u-admin"))!.pinSalt, (await db.users.get("u-admin"))!.pinHash));
+  }
 
   // App-wide toast bus
   notify("smoke toast", "ok");

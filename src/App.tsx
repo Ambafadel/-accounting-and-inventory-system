@@ -42,8 +42,9 @@ function Shell() {
   }, [load]);
 
   // Re-lock after the app was left in the background for a while, so opening
-  // it again asks for the fingerprint (or PIN). The OS biometric prompt and
-  // the share sheet briefly background the app; those are ignored.
+  // it again asks for the fingerprint (or the PIN). The OS biometric prompt
+  // and the share sheet briefly background the app; those are ignored.
+  // Biometric unlock can be switched off in Settings → التطبيق والأمان.
   useEffect(() => {
     let hiddenAt = 0;
     const shouldLock = async () => {
@@ -52,10 +53,13 @@ function Shell() {
       hiddenAt = 0;
       if (away < 60_000) return; // short hop (share sheet, notification) → stay unlocked
       if (bio.isPromptActive() || bio.sincePromptEnded() < 3000) return;
-      const binding = bio.loadBinding();
-      if (!binding) return;
+      if (!bio.enabled()) return;
       if (!useSession.getState().currentUser) return;
-      if (!(await bio.available())) return;
+      if (bio.isNative()) {
+        if (!(await bio.available())) return;
+      } else if (!bio.loadBinding()) {
+        return;
+      }
       useSession.getState().lock();
     };
     const onState = (active: boolean) => {

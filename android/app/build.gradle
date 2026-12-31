@@ -1,5 +1,18 @@
 apply plugin: 'com.android.application'
 
+// ---------------------------------------------------------------------------
+// Signing
+//
+// Every APK published as «apk-latest» must be signed with the SAME key, or
+// Android refuses to install it over the previous build ("App not installed")
+// and users stay stuck on an old version without knowing why. The committed
+// keystore file (android/keystore/lulua-release.p12) is therefore used for
+// both the debug and the release variant; it is a self-signed
+// «lulua» certificate generated once for this app (see README §4).
+// ---------------------------------------------------------------------------
+def luluaKeystore = rootProject.file('keystore/lulua-release.p12')
+def hasLuluaKeystore = luluaKeystore.exists()
+
 android {
     namespace "com.almahrah.lulua"
     compileSdk rootProject.ext.compileSdkVersion
@@ -7,8 +20,8 @@ android {
         applicationId "com.almahrah.lulua"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 3
-        versionName "1.2.0"
+        versionCode 6
+        versionName "1.5.0"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
              // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.
@@ -16,14 +29,28 @@ android {
             ignoreAssetsPattern '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'
         }
     }
+    signingConfigs {
+        if (hasLuluaKeystore) {
+            lulua {
+                storeFile luluaKeystore
+                storePassword 'lulua-build'
+                keyAlias 'lulua'
+                keyPassword 'lulua-build'
+            }
+        }
+    }
     buildTypes {
+        debug {
+            // Same key as release so an APK update installs in place.
+            if (hasLuluaKeystore) signingConfig signingConfigs.lulua
+        }
         release {
             minifyEnabled false
             proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
-            // Signed with the debug keystore so CI can produce an installable APK
-            // without storing release secrets. Replace with a release keystore
-            // (see android/keystore.properties) before publishing to Play.
-            signingConfig signingConfigs.debug
+            // Signed with the committed «lulua» key so CI can produce an
+            // installable APK whose updates never collide with the previous
+            // build (replace with a Play keystore before publishing to Play).
+            signingConfig hasLuluaKeystore ? signingConfigs.lulua : signingConfigs.debug
         }
     }
     buildFeatures {

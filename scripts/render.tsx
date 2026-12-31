@@ -54,7 +54,7 @@ const errors: string[] = [];
 const origError = console.error;
 console.error = (...args: any[]) => {
   const msg = args.map((a) => (a instanceof Error ? a.message : String(a))).join(" ");
-  if (/not wrapped in act|Warning: An update|not implemented|getContext/.test(msg)) return;
+  if (/not wrapped in act|Warning: An update|not implemented|getContext|Window's scrollTo/.test(msg)) return;
   errors.push(msg);
   origError(...args);
 };
@@ -104,6 +104,13 @@ for (const [name, load, expectedTextAny] of screens) {
       check("Home: shows facility name", text.includes("لؤلؤة المهرة"), text.slice(0, 200));
       check("Home: shows facility description", text.includes("منشأة متخصصة"), text.slice(0, 300));
       check("Home: shows monogram fallback (no logo)", text.includes("لم"), text.slice(0, 120));
+    }
+    if (name === "Auth") {
+      check("Auth: no demo PIN hint on the login card", !/1234/.test(text) && !text.includes("تجريبي"), text.slice(0, 300));
+      // Biometric unlock is available again (Android BiometricPrompt), but in
+      // jsdom there is no device biometry → no button and no auto prompt.
+      check("Auth: no fingerprint button without device biometry", !text.includes("فتح بالبصمة"), text.slice(0, 300));
+      check("Auth: PIN field + unlock button", container.querySelector('input[type="password"]') !== null && text.includes("فتح"), text.slice(0, 200));
     }
     if (name === "Settings") {
       check("Settings: facility tab has labelled fields", text.includes("المحافظة") && text.includes("المديرية") && text.includes("الهاتف"), text.slice(0, 300));
@@ -173,12 +180,77 @@ try {
       check("Settings/sync: local mode by default", tabText.includes("محلي (بدون شبكة)"), tabText.slice(0, 300));
     }
     if (wants === "التطبيق والأمان") {
-      check("Settings/app: install + biometric panels", tabText.includes("تثبيت التطبيق") && tabText.includes("الفتح بالبصمة"), tabText.slice(0, 300));
-      check("Settings/app: explains missing WebAuthn in test env", tabText.includes("لا يدعم الفتح بالبصمة"), tabText.slice(0, 300));
+      check("Settings/app: install panel still renders", tabText.includes("تثبيت التطبيق"), tabText.slice(0, 300));
+      check("Settings/app: no PIN hint", !/1234/.test(tabText), tabText.slice(0, 400));
+      check("Settings/app: biometric security card present", tabText.includes("الأمان والصلاحيات") && (tabText.includes("الفتح ببصمة الجهاز") || tabText.includes("الجهاز لا يدعم الفتح بالبصمة")), tabText.slice(0, 400));
+      check("Settings/app: explains biometric + PIN fallback", tabText.includes("يبقى الرقم السري بديلاً دائماً"), tabText.slice(0, 400));
+      check("Settings/app: offers «تغيير الرقم السري»", tabText.includes("تغيير الرقم السري"), tabText.slice(0, 400));
     }
     if (wants === "لوحة الأداء") {
       check("Settings/perf: live metrics grid", tabText.includes("إطارات/ثانية") && tabText.includes("أكبر رسم أولي") && tabText.includes("ذاكرة JS"), tabText.slice(0, 300));
       check("Settings/perf: dataset sizes from cache", tabText.includes("السندات") && tabText.includes("سجلات المخزون"), tabText.slice(0, 300));
+    }
+  }
+  await act(async () => {
+    root.unmount();
+  });
+
+  // ---- Users tab: change PIN UI (no plaintext PIN anywhere) ----
+  root = createRoot(container);
+  await act(async () => {
+    root.render(
+      React.createElement(I18nProvider, { initial: "ar" },
+        React.createElement(MemoryRouter, null, React.createElement(SettingsComp as any))),
+    );
+  });
+  await act(async () => { await new Promise((r) => setTimeout(r, 80)); });
+  const usersTab = (Array.from(container.querySelectorAll('[role="tab"]')) as HTMLElement[]).find((t) => (t.textContent ?? "").includes("المستخدمون"));
+  check("Settings: users tab exists", !!usersTab);
+  if (usersTab) {
+    await act(async () => { usersTab.click(); });
+    await act(async () => { await new Promise((r) => setTimeout(r, 80)); });
+    const ut = container.textContent ?? "";
+    check("Settings/users: change-PIN card present", ut.includes("تغيير الرقم السري") && ut.includes("الرقم السري الحالي") && ut.includes("الرقم السري الجديد") && ut.includes("تأكيد الرقم السري الجديد"), ut.slice(0, 500));
+    check("Settings/users: PIN inputs are password fields", container.querySelectorAll('input[name^="pin-"]').length === 3 && Array.from(container.querySelectorAll('input[name^="pin-"]')).every((i) => (i as HTMLInputElement).type === "password"), String(container.querySelectorAll('input[name^="pin-"]').length));
+    check("Settings/users: no plaintext PIN shown", !/1234/.test(ut), ut.slice(0, 400));
+    // Fill the form: wrong current PIN → error flash; right PIN → hash changes.
+    const pwCur = container.querySelector('input[name="pin-current"]') as HTMLInputElement;
+    const pwNew = container.querySelector('input[name="pin-new"]') as HTMLInputElement;
+    const pwConfirm = container.querySelector('input[name="pin-confirm"]') as HTMLInputElement;
+    const setVal = Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, "value")!.set!;
+    const typeInto = async (el: HTMLInputElement, v: string) => {
+      await act(async () => {
+        setVal.call(el, v);
+        el.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+      });
+    };
+    const adminBefore = (await db.users.get("u-admin"))!;
+    await typeInto(pwCur, "0000");
+    await typeInto(pwNew, "5566");
+    await typeInto(pwConfirm, "5566");
+    // The change form is the last card on the tab; its submit button is the
+    // last «تغيير الرقم السري» button in the DOM.
+    const changeBtns = Array.from(container.querySelectorAll("button")).filter((b) => (b.textContent ?? "").includes("تغيير الرقم السري")) as HTMLElement[];
+    const changeBtn = changeBtns[changeBtns.length - 1] ?? null;
+    check("Settings/users: change button exists", !!changeBtn);
+    if (changeBtn) {
+      await act(async () => { changeBtn.click(); });
+      await act(async () => { await new Promise((r) => setTimeout(r, 120)); });
+      const afterBad = container.textContent ?? "";
+      check("Settings/users: wrong current PIN is rejected", afterBad.includes("الرقم السري الحالي غير صحيح") && (await db.users.get("u-admin"))!.pinHash === adminBefore.pinHash, afterBad.slice(-300));
+      await typeInto(pwCur, "1234");
+      await act(async () => { changeBtn.click(); });
+      await act(async () => { await new Promise((r) => setTimeout(r, 200)); });
+      const adminAfter = (await db.users.get("u-admin"))!;
+      const { verifyPin } = await import("../src/domain/security");
+      check("Settings/users: PIN changed (new hash, new salt)", adminAfter.pinHash !== adminBefore.pinHash && adminAfter.pinSalt !== adminBefore.pinSalt && await verifyPin("5566", adminAfter.pinSalt, adminAfter.pinHash) && !(await verifyPin("1234", adminAfter.pinSalt, adminAfter.pinHash)), adminAfter.pinSalt);
+      const afterGood = container.textContent ?? "";
+      check("Settings/users: success toast shown", afterGood.includes("تم تغيير الرقم السري"), afterGood.slice(-300));
+      // restore 1234 for the rest of the suite
+      const { hashPin, randomSalt } = await import("../src/domain/security");
+      const salt = randomSalt();
+      await db.users.put({ ...adminAfter, pinSalt: salt, pinHash: await hashPin("1234", salt) });
+      useSession.setState({ currentUser: await db.users.get("u-admin") });
     }
   }
   await act(async () => { root.unmount(); });
@@ -291,6 +363,96 @@ try {
   check("Home/share: summary share button rendered", Array.from(container.querySelectorAll("button")).some((b) => (b.textContent ?? "").includes("مشاركة الملخص")), "");
   await act(async () => { root2.unmount(); });
 
+  // ---- Entry: saved vouchers list with edit / cancel / delete-draft ----
+  {
+    const EntryComp = (await import("../src/screens/Entry")).default;
+    const r3 = await renderScreen(EntryComp);
+    await act(async () => { await new Promise((r) => setTimeout(r, 120)); });
+    const entryText = container.textContent ?? "";
+    check("Entry/history: saved vouchers card is shown", entryText.includes("السندات المسجلة") && entryText.includes("RCV-0001"), entryText.slice(0, 500));
+    check("Entry/history: «عرض كل السندات» toggle present", entryText.includes("عرض كل السندات"), entryText.slice(0, 500));
+    const editBtn = Array.from(container.querySelectorAll("button")).find((b) => (b.textContent ?? "").trim() === "تعديل") as HTMLElement | undefined;
+    check("Entry/history: posted voucher has an «تعديل» button", !!editBtn, String(container.querySelectorAll("button").length));
+    if (editBtn) {
+      await act(async () => { editBtn.click(); });
+      await act(async () => { await new Promise((r) => setTimeout(r, 120)); });
+      const editingText = container.textContent ?? "";
+      check("Entry/edit: banner shows «تعديل السند» with the voucher number", editingText.includes("تعديل السند") && editingText.includes("RCV-0001") && editingText.includes("أنت تعدّل سنداً محفوظاً"), editingText.slice(0, 600));
+      const saveBtn = Array.from(container.querySelectorAll("button")).find((b) => (b.textContent ?? "").includes("حفظ · تعديل السند")) as HTMLElement | undefined;
+      check("Entry/edit: save button switches to «حفظ · تعديل السند»", !!saveBtn, editingText.slice(-400));
+      // change the qty of the first line and save → stock recalculates
+      const qtyInput = Array.from(container.querySelectorAll('input[type="number"]')).find((i) => (i as HTMLInputElement).value === "500") as HTMLInputElement | undefined;
+      check("Entry/edit: existing receipt line qty loaded into the form", !!qtyInput, String(Array.from(container.querySelectorAll('input[type="number"]')).map((i) => (i as HTMLInputElement).value).join(",")));
+      if (qtyInput && saveBtn) {
+        const setVal = Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, "value")!.set!;
+        await act(async () => { setVal.call(qtyInput, "450"); qtyInput.dispatchEvent(new dom.window.Event("input", { bubbles: true })); });
+        const { db: db2 } = await import("../src/db/schema");
+        await act(async () => { saveBtn.click(); });
+        await act(async () => { await new Promise((r) => setTimeout(r, 400)); });
+        const afterText = container.textContent ?? "";
+        const rcvLine = (await db2.voucherLines.where("voucherId").equals("v-r1").toArray()).find((l) => l.id === "vl-r1");
+        check("Entry/edit: saved edit updates the line qty (500 → 450)", rcvLine?.qty === 450, String(rcvLine?.qty));
+        const inv = (await db2.inventory.toArray()).find((r) => r.itemId === "it-1" && r.batchNo === "LOT-100" && r.stage === "raw");
+        check("Entry/edit: stock recalculated after the edit", Math.abs((inv?.qty ?? 0) - 150) < 1e-6, String(inv?.qty));
+        check("Entry/edit: success message shown", afterText.includes("تم حفظ التعديل"), afterText.slice(-300));
+      }
+    }
+    await act(async () => { r3.unmount(); });
+  }
+  {
+    // cancel the seeded disbursement DSB-0001 from the receipt-list of its tab
+    const { db: dbDbg } = await import("../src/db/schema");
+    const seededDisb = await dbDbg.vouchers.get("v-d1");
+    const EntryComp2 = (await import("../src/screens/Entry")).default;
+    const r3b = await renderScreen(EntryComp2);
+    const disbTab = (Array.from(container.querySelectorAll('[role="tab"]')) as HTMLElement[]).find((t) => (t.textContent ?? "").includes("سند صرف"));
+    check("Entry/history: disbursement tab exists", !!disbTab);
+    if (disbTab) {
+      await act(async () => { disbTab.click(); });
+      await act(async () => { await new Promise((r) => setTimeout(r, 200)); });
+      const histText = container.textContent ?? "";
+      check("Entry/history: posted disbursement listed with «إلغاء السند»", histText.includes("DSB-0001") && histText.includes("إلغاء السند"), histText.slice(0, 600));
+      const cancelBtn = Array.from(container.querySelectorAll("button")).find((b) => (b.textContent ?? "").trim() === "إلغاء السند") as HTMLElement | undefined;
+      check("Entry/history: «إلغاء السند» button found", !!cancelBtn);
+      if (cancelBtn) {
+        dom.window.confirm = () => true;
+        await act(async () => { cancelBtn.click(); });
+        await act(async () => { await new Promise((r) => setTimeout(r, 400)); });
+        const v = await dbDbg.vouchers.get("v-d1");
+        check("Entry/history: voucher cancelled (status = cancelled)", v?.status === "cancelled" && seededDisb?.status === "posted", v?.status);
+        const afterCancelText = container.textContent ?? "";
+        check("Entry/history: cancelled badge + message shown", afterCancelText.includes("ملغى") && afterCancelText.includes("تم إلغاء السند"), afterCancelText.slice(-400));
+      }
+    }
+    await act(async () => { r3b.unmount(); });
+  }
+
+  // ---- Biometric binding: a remembered profile persists + can be cleared ----
+  {
+    const bioMod = await import("../src/lib/biometric");
+    bioMod.saveBinding({ userId: "u-admin", username: "admin", displayName: "مدير النظام", kind: "native", createdAt: Date.now() });
+    check("biometric: binding persisted in localStorage", bioMod.loadBinding()?.userId === "u-admin" && bioMod.loadBinding()?.kind === "native", JSON.stringify(bioMod.loadBinding()));
+    bioMod.clearBinding();
+    check("biometric: binding cleared", bioMod.loadBinding() === null, "");
+    bioMod.setEnabled(false);
+    check("biometric: switch off persists", bioMod.enabled() === false, "");
+    bioMod.setEnabled(true);
+    check("biometric: switch on persists", bioMod.enabled() === true, "");
+    // Auth screen degrades cleanly when no device biometry exists (jsdom).
+    const AuthComp = (await import("../src/screens/Auth")).default;
+    useSession.setState({ currentUser: null, locked: true });
+    const r4 = createRoot(container);
+    await act(async () => {
+      r4.render(React.createElement(I18nProvider, { initial: "ar" }, React.createElement(MemoryRouter, null, React.createElement(AuthComp as any))));
+    });
+    await act(async () => { await new Promise((r) => setTimeout(r, 120)); });
+    const authText = container.textContent ?? "";
+    check("Auth/biometric: no fingerprint button without device support", !authText.includes("فتح بالبصمة") && !/1234/.test(authText), authText.slice(0, 300));
+    check("Auth/biometric: PIN form stays as the fallback", container.querySelector('input[type="password"]') !== null && authText.includes("فتح"), authText.slice(0, 200));
+    useSession.setState({ currentUser: admin, locked: false });
+    await act(async () => { r4.unmount(); });
+  }
+
   // ---- Entry: packing auto-link checkbox ----
   const EntryComp = (await import("../src/screens/Entry")).default;
   root2 = await renderScreen(EntryComp);
@@ -349,7 +511,90 @@ try {
   console.log("FAIL new-ui block threw:", e?.message ?? e);
 }
 
-check("no runtime console errors", errors.length === 0, errors.slice(0, 5).join(" | "));
+// ---------------------------------------------------------------------------
+// Excel import through the real Settings UI: choose a file on the hidden
+// input → rows are written to IndexedDB → the shared cache (what Entry,
+// Summary and Reports read) shows the new items immediately, and the report
+// card is rendered.
+// ---------------------------------------------------------------------------
+try {
+  const { useData } = await import("../src/store/data");
+  const { default: SettingsImport } = await import("../src/screens/Settings");
+  const XLSX = await import("xlsx");
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([
+    ["الكود", "الاسم", "الباركود", "الحجم", "العبوة", "الوحدة"],
+    ["IMP-900", "صنف مستورد من الواجهة", "6221000009001", "كبير", "صندوق", "كجم"],
+    ["IMP-901", "صنف مستورد ثانٍ", "6221000009002", "متوسط", "كارتون", "كجم"],
+  ]), "الأصناف");
+  const bytes = XLSX.write(wb, { type: "array", bookType: "xlsx" }) as ArrayBuffer;
+  const file = new dom.window.File([bytes], "items.xlsx", { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" });
+
+  const root = createRoot(container);
+  await act(async () => {
+    root.render(
+      React.createElement(I18nProvider, { initial: "ar" },
+        React.createElement(MemoryRouter, null, React.createElement(SettingsImport as any))),
+    );
+  });
+  await act(async () => { await new Promise((r) => setTimeout(r, 80)); });
+  const refTab = (Array.from(container.querySelectorAll('[role="tab"]')) as HTMLElement[]).find((t) => (t.textContent ?? "").includes("البيانات المرجعية"));
+  check("Import UI: reference tab exists", !!refTab);
+  if (refTab) {
+    await act(async () => { refTab.click(); });
+    await act(async () => { await new Promise((r) => setTimeout(r, 80)); });
+    const tabText = container.textContent ?? "";
+    check("Import UI: import button + hint shown", tabText.includes("استيراد Excel") && tabText.includes("الأصناف والقوائم"), tabText.slice(0, 400));
+    const input = container.querySelector('input[type="file"][accept*=".xlsx"]') as HTMLInputElement | null;
+    check("Import UI: hidden xlsx file input exists", !!input, String(container.querySelectorAll('input[type="file"]').length));
+    if (input) {
+      // jsdom's File.arrayBuffer exists on the jsdom File; if not, polyfill it.
+      if (typeof (file as any).arrayBuffer !== "function") {
+        (file as any).arrayBuffer = async () => bytes.slice(0);
+      }
+      Object.defineProperty(input, "files", { value: [file], configurable: true });
+      const itemsBefore = (await db.items.count());
+      await act(async () => { input.dispatchEvent(new dom.window.Event("change", { bubbles: true })); });
+      await act(async () => { await new Promise((r) => setTimeout(r, 400)); });
+      const afterText = container.textContent ?? "";
+      check("Import UI: report says imported", afterText.includes("تم الاستيراد"), afterText.slice(-500));
+      check("Import UI: report lists sheets", afterText.includes("الأصناف") && afterText.includes("الأوراق"), afterText.slice(-500));
+      const itemsNow = await db.items.toArray();
+      check("Import UI: rows written to IndexedDB", itemsNow.length === itemsBefore + 2 && itemsNow.some((i) => i.code === "IMP-900" && i.name === "صنف مستورد من الواجهة" && i.barcode === "6221000009001" && i.defaultSize === "كبير" && i.defaultPackage === "صندوق"), JSON.stringify(itemsNow.filter((i) => i.code.startsWith("IMP-")).map((i) => [i.code, i.name])));
+      const cached = useData.getState().items;
+      check("Import UI: shared cache refreshed (items visible app-wide)", cached.some((i) => i.code === "IMP-900") && cached.some((i) => i.code === "IMP-901") && cached.length === itemsNow.length, `${cached.length}/${itemsNow.length}`);
+      check("Import UI: imported count shown in the report", afterText.includes("٢") || afterText.includes("2"), afterText.slice(-400));
+    }
+  }
+  await act(async () => { root.unmount(); });
+} catch (e: any) {
+  failures++;
+  console.log("FAIL excel-import-ui block threw:", e?.message ?? e);
+}
+
+// ---------------------------------------------------------------------------
+// Branded PDFs from the real app context: facility + signed-in user come from
+// the shared stores, and the document embeds the Arabic font.
+// ---------------------------------------------------------------------------
+try {
+  const { currentBrand, pdfBytes } = await import("../src/lib/export");
+  const { useData } = await import("../src/store/data");
+  await useData.getState().load();
+  const brand = currentBrand();
+  check("PDF brand: facility from the store", brand.facility?.name === "لؤلؤة المهرة", JSON.stringify(brand.facility?.name));
+  check("PDF brand: description from the store", (brand.facility?.description ?? "").includes("منشأة متخصصة"), brand.facility?.description ?? "");
+  check("PDF brand: signed-in user from the session", !!brand.user && brand.user.username === "admin", JSON.stringify(brand.user?.username ?? null));
+
+  const bytes = await pdfBytes("ملخص المخزون", ["الصنف", "الكمية"], [["سمك التونة", "٢٠٠ كغ"]], { brand });
+  let raw = "";
+  for (let i = 0; i < bytes.length; i++) raw += String.fromCharCode(bytes[i]);
+  check("PDF brand: builds in the app context and embeds Amiri", raw.startsWith("%PDF") && raw.includes("/FontFile2") && /Amiri/.test(raw), `len=${bytes.length}`);
+} catch (e: any) {
+  failures++;
+  console.log("FAIL branded-pdf block threw:", e?.message ?? e);
+}
+
+check("no console errors", errors.length === 0, errors.slice(0, 5).join(" | "));
 
 console.log(failures === 0 ? "\nALL RENDER TESTS PASSED" : `\n${failures} RENDER FAILURE(S)`);
 process.exit(failures === 0 ? 0 : 1);

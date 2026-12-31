@@ -1,27 +1,31 @@
-// Quick unlock with the device's screen lock.
+// Quick unlock with the device's screen lock (fingerprint / face / iris).
 //
 // Two back-ends, chosen at runtime — this is what makes the feature work on
 // real Android phones:
 //
 //  1. NATIVE (the packaged Capacitor app): `@aparajita/capacitor-biometric-auth`
-//     shows the OS biometric prompt (fingerprint / face / iris) using
-//     androidx.biometric, with the device PIN/pattern as fallback. This does
-//     *not* depend on WebAuthn, which is unavailable on Capacitor webviews
-//     (non-HTTPS origin `https://localhost` served by WebViewAssetLoader has
-//     no `.well-known/assetlinks.json`, so chrome's WebAuthn refuses to run).
+//     raises the real Android BiometricPrompt (androidx.biometric) with the
+//     device PIN/pattern/password as fallback. This does *not* depend on
+//     WebAuthn, which is unavailable inside a Capacitor WebView.
 //  2. WEB (a browser / installed PWA on https): WebAuthn platform authenticator
 //     (`navigator.credentials.create/get`).
 //
-// Both are a local *presence* check layered on the already-signed-in profile;
-// the PIN remains the fallback that signs a user in on a brand-new device.
-// A single binding record (per user) is stored in localStorage:
+// The PIN stays the primary credential and the fallback everywhere: biometric
+// only *unlocks* the profile that was last signed in on this device. A user
+// must sign in with the PIN once per device; from then on the app opens with
+// the fingerprint (when the device has one enrolled) and the PIN form stays
+// right there as the alternative.
+//
+// A binding record (per device) is stored in localStorage:
 //   { userId, username, displayName, kind: "native" | "webauthn", credentialId?, createdAt }
-// so "enabled" is shared by both back-ends and survives reinstall-free upgrades.
+// and a user-facing switch (`lulua_bio_enabled`, default ON) lets the user turn
+// the fingerprint unlock off from Settings → التطبيق والأمان.
 
 import { Capacitor } from "@capacitor/core";
 import type { BiometryError } from "@aparajita/capacitor-biometric-auth";
 
 const STORAGE_KEY = "lulua_biometric";
+const ENABLED_KEY = "lulua_bio_enabled";
 
 export interface BiometricBinding {
   userId: string;
@@ -69,11 +73,23 @@ export function isNative(): boolean {
   try { return Capacitor.isNativePlatform(); } catch { return false; }
 }
 
+// ---- user switch ----------------------------------------------------------
+
+/** Is the fingerprint unlock switched on for this device? (default: yes) */
+export function enabled(): boolean {
+  try { return localStorage.getItem(ENABLED_KEY) !== "0"; } catch { return true; }
+}
+
+export function setEnabled(on: boolean): void {
+  try { localStorage.setItem(ENABLED_KEY, on ? "1" : "0"); } catch { /* storage unavailable */ }
+}
+
 // ---- native (Capacitor) ---------------------------------------------------
 
 interface NativeBiometry {
   available: boolean;
-  type: number; // BiometryType
+  type: number;
+  reason: string;
 }
 
 /** Lazily import the native plugin (and pull it out of the boot chunk). */
@@ -82,17 +98,18 @@ async function nativeAuth() {
   return m.BiometricAuth;
 }
 
-/** Ask the OS whether biometrics (or device credential) are enrolled. */
+/** Ask the OS whether biometrics (or a secure device lock) are enrolled. */
 async function nativeCheck(): Promise<NativeBiometry> {
   try {
     const BiometricAuth = await nativeAuth();
     const res = await BiometricAuth.checkBiometry();
-    // `isAvailable` covers face/fingerprint/iris; `deviceIsSecure` allows the
-    // device PIN/pattern/password prompt as fallback.
+    // `isAvailable` covers enrolled face/fingerprint/iris; `deviceIsSecure`
+    // means the phone has a PIN/pattern/password — the OS prompt then accepts
+    // it as the fallback, so the feature still works when only that is set.
     const available = !!(res?.isAvailable || res?.deviceIsSecure);
-    return { available, type: Number(res?.biometryType ?? 0) };
+    return { available, type: Number(res?.biometryType ?? 0), reason: res?.reason ?? "" };
   } catch {
-    return { available: false, type: 0 };
+    return { available: false, type: 0, reason: "" };
   }
 }
 
@@ -151,8 +168,10 @@ function webCryptoSupported(): boolean {
     return (
       typeof window !== "undefined" &&
       typeof navigator !== "undefined" &&
-      typeof (navigator as Navigator & { credentials?: unknown }).credentials !== "undefined" &&
-      typeof window.PublicKeyCredential !== "undefined"
+      "credentials" in navigator &&
+      typeof window.PublicKeyCredential !== "undefined" &&
+      typeof crypto !== "undefined" &&
+      typeof crypto.subtle !== "undefined"
     );
   } catch {
     return false;
@@ -182,16 +201,9 @@ function rpId(): string | undefined {
   }
 }
 
-/** Legacy name kept for the tests and for web-only callers. */
-export function supported(): boolean {
-  return webCryptoSupported();
-}
+// ---- public API -----------------------------------------------------------
 
-/**
- * Whether any quick-unlock back-end can be used right now.
- * `available` is async because both the OS biometry check and the WebAuthn
- * platform-authenticator probe are async.
- */
+/** Whether any quick-unlock back-end can be used right now. */
 export async function available(): Promise<boolean> {
   if (isNative()) return (await nativeCheck()).available;
   return webAvailable();
@@ -214,12 +226,26 @@ export function loadBinding(): BiometricBinding | null {
   }
 }
 
+export function saveBinding(b: BiometricBinding): void {
+  try { localStorage.setItem(STORAGE_KEY, JSON.stringify(b)); } catch { /* storage unavailable */ }
+}
+
 export function clearBinding(): void {
   try { localStorage.removeItem(STORAGE_KEY); } catch { /* storage unavailable */ }
 }
 
-function saveBinding(b: BiometricBinding): void {
-  try { localStorage.setItem(STORAGE_KEY, JSON.stringify(b)); } catch { /* storage unavailable */ }
+/**
+ * Remember which user may be unlocked with the device biometry. Called after
+ * a successful PIN sign-in inside the Android/iOS app: from the next launch
+ * on, the OS fingerprint prompt unlocks that profile (the PIN always stays as
+ * the alternative).
+ */
+export function rememberUser(u: { id: string; username: string; displayName: string }): void {
+  if (!isNative()) return;
+  saveBinding({
+    userId: u.id, username: u.username, displayName: u.displayName,
+    kind: "native", createdAt: Date.now(),
+  });
 }
 
 function classifyWebError(err: unknown): BiometricError {
@@ -228,8 +254,6 @@ function classifyWebError(err: unknown): BiometricError {
   if (name === "SecurityError" || name === "NotSupportedError") return "unsupported";
   return "failed";
 }
-
-// ---- public API -----------------------------------------------------------
 
 export interface PromptTexts {
   reason?: string;
@@ -245,11 +269,8 @@ export async function register(
     const res = await nativePrompt(texts?.reason ?? "تأكيد الهوية لتفعيل الفتح السريع", texts?.cancel ?? "إلغاء");
     if (!res.ok) return res;
     const binding: BiometricBinding = {
-      userId: user.id,
-      username: user.username,
-      displayName: user.displayName,
-      kind: "native",
-      createdAt: Date.now(),
+      userId: user.id, username: user.username, displayName: user.displayName,
+      kind: "native", createdAt: Date.now(),
     };
     saveBinding(binding);
     return { ok: true, value: binding };
@@ -279,12 +300,8 @@ export async function register(
     })) as PublicKeyCredential | null;
     if (!cred) return { ok: false, error: "failed" };
     const binding: BiometricBinding = {
-      userId: user.id,
-      username: user.username,
-      displayName: user.displayName,
-      kind: "webauthn",
-      credentialId: b64u.encode(cred.rawId),
-      createdAt: Date.now(),
+      userId: user.id, username: user.username, displayName: user.displayName,
+      kind: "webauthn", credentialId: b64u.encode(cred.rawId), createdAt: Date.now(),
     };
     saveBinding(binding);
     return { ok: true, value: binding };
@@ -293,20 +310,28 @@ export async function register(
   }
 }
 
-/** Verify the quick-unlock prompt for the bound user. */
+/**
+ * Verify the quick-unlock prompt.
+ *
+ * On the native app this always asks the OS (fingerprint / face / device PIN)
+ * — no prior "enable" step is needed, so the feature works straight after the
+ * first PIN sign-in. In a browser a registered WebAuthn credential is required.
+ */
 export async function verify(userId?: string, texts?: PromptTexts): Promise<BiometricResult> {
   const binding = loadBinding();
-  if (!binding) return { ok: false, error: "none" };
-  if (userId && binding.userId !== userId) return { ok: false, error: "mismatch" };
 
-  // Native binding → OS prompt. A WebAuthn binding uses the browser
-  // authenticator, unless the browser has none but the app shell is native.
-  if (binding.kind === "native" || (isNative() && !webCryptoSupported())) {
+  if (isNative()) {
+    if (userId && binding && binding.userId !== userId) return { ok: false, error: "mismatch" };
     const res = await nativePrompt(texts?.reason ?? "تأكيد الهوية لفتح التطبيق", texts?.cancel ?? "الرقم السري");
     if (!res.ok) return res;
-    return { ok: true, value: binding };
+    const value: BiometricBinding = binding ?? {
+      userId: userId ?? "", username: "", displayName: "", kind: "native", createdAt: Date.now(),
+    };
+    return { ok: true, value };
   }
 
+  if (!binding || binding.kind !== "webauthn" || !binding.credentialId) return { ok: false, error: "none" };
+  if (userId && binding.userId !== userId) return { ok: false, error: "mismatch" };
   if (!webCryptoSupported()) return { ok: false, error: "unsupported" };
   try {
     const challenge = randomBytes(32);
@@ -314,7 +339,7 @@ export async function verify(userId?: string, texts?: PromptTexts): Promise<Biom
       publicKey: {
         challenge: challenge as unknown as BufferSource,
         allowCredentials: [
-          { type: "public-key", id: b64u.decode(binding.credentialId ?? "") as unknown as BufferSource },
+          { type: "public-key", id: b64u.decode(binding.credentialId) as unknown as BufferSource },
         ],
         userVerification: "required",
         timeout: 60_000,

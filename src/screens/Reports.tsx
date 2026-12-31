@@ -176,7 +176,13 @@ export default function Reports() {
           <h2 className="text-sm font-bold text-slate-800 dark:text-slate-100">{t("report_detail")}</h2>
           <div className="flex flex-wrap gap-2">
             <Btn variant="teal" size="sm" icon={<IconExcel />} onClick={() => { void exportExcel(`report-${year}-${month}.xlsx`, [{ name: "Detail", rows: exportRows }]); }}>Excel</Btn>
-            <Btn variant="ghost" size="sm" icon={<IconPdf />} onClick={() => { void exportPdf(`report-${year}-${month}.pdf`, t("report_detail"), Object.keys(exportRows[0] ?? { Number: "" }), exportRows.map((r) => Object.values(r))); }}>PDF</Btn>
+            <Btn variant="ghost" size="sm" icon={<IconPdf />} onClick={() => { void exportPdf(
+              `report-${year}-${month}.pdf`,
+              t("report_detail"),
+              Object.keys(exportRows[0] ?? { Number: "" }),
+              exportRows.map((r) => Object.values(r)),
+              { subtitle: `${t("entry_date")}: ${year}-${String(month).padStart(2, "0")}` },
+            ); }}>PDF</Btn>
             <ShareButton
               size="sm"
               label={t("share_report")}

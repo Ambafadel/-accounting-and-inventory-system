@@ -3,11 +3,12 @@ import { useSearchParams } from "react-router-dom";
 import { useI18n } from "@/i18n";
 import { useSession, can } from "@/store/session";
 import { db } from "@/db/schema";
-import { uid, todayISO, num } from "@/lib/format";
+import { uid, todayISO, num, kg } from "@/lib/format";
 import { computeFifoDraws, validatePackingLinks } from "@/domain/fifo";
 import { autoLinkDraws, computeAutoLinks, loadUnpackedReceiptLines, MAX_PACKING_LINKS, type UnpackedReceiptLine } from "@/domain/packingAuto";
 import { applyReceipt, applyPacking, applyDisbursement } from "@/domain/balances";
 import { canModifyVoucher } from "@/domain/closure";
+import { editVoucher, cancelVoucher, deleteDraftVoucher, VoucherEditError } from "@/domain/vouchers";
 import { enqueue } from "@/domain/sync";
 import { refreshHot, useData } from "@/store/data";
 import { Card, Btn, Field, Input, Select, Tabs, Badge, Toast, Empty } from "@/components/ui";
@@ -16,7 +17,7 @@ import { shareText } from "@/lib/share";
 import ScanModal from "@/components/ScanModal";
 import {
   IconReceipt, IconPackagePlus, IconTruck, IconPlus, IconSave, IconFilePen, IconCheckCheck,
-  IconRefresh, IconX, IconClipboardList, IconScan, IconSquareCheck, IconLink,
+  IconRefresh, IconX, IconClipboardList, IconScan, IconSquareCheck, IconLink, IconPencil, IconTrash, IconHistory,
 } from "@/components/icons";
 import type { Voucher, VoucherLine, VoucherType, PackingReceiptLink } from "@/types";
 
@@ -40,6 +41,7 @@ export default function Entry() {
   const warehouses = useData((s) => s.warehouses);
   const sizes = useData((s) => s.sizes);
   const packages = useData((s) => s.packages);
+  const qtyByVoucher = useData((s) => s.qtyByVoucher);
 
   const [date, setDate] = useState(todayISO());
   const [partyId, setPartyId] = useState("");
@@ -60,6 +62,16 @@ export default function Entry() {
   const [msg, setMsg] = useState("");
   const [saving, setSaving] = useState(false);
   const [drafts, setDrafts] = useState<Voucher[]>([]);
+  // Saved vouchers of the current type (posted / draft / cancelled) with
+  // «تعديل» / «إلغاء» / «حذف مسودة» — corrections of wrong entries.
+  const [history, setHistory] = useState<Voucher[]>([]);
+  const [historyAll, setHistoryAll] = useState(false);
+  // The voucher currently open for editing (null = new voucher form).
+  const [editing, setEditing] = useState<Voucher | null>(null);
+  // Lines loaded with `editing` (index-aligned with the form lines) so an
+  // edit keeps each existing line's id.
+  const [editingLines, setEditingLines] = useState<VoucherLine[]>([]);
+  const [listBusy, setListBusy] = useState("");
   const [scanIdx, setScanIdx] = useState<number | null>(null);
   // «مربع صغير»: when ticked, saving a packing voucher auto-links the
   // un-packed / partly packed receipt lines (by inventory key, FIFO).
@@ -79,14 +91,14 @@ export default function Entry() {
     // Drafts are ordered by createdAt and capped: the list is a quick-pick, not
     // an archive. This keeps the query bounded no matter how old the database is.
     const all = await db.vouchers.where("type").equals(type).toArray();
-    setDrafts(
-      all.filter((v) => v.status === "draft")
-        .sort((a, b) => b.createdAt - a.createdAt)
-        .slice(0, 10),
-    );
+    const sorted = all.sort((a, b) => b.createdAt - a.createdAt);
+    setDrafts(sorted.filter((v) => v.status === "draft").slice(0, 10));
+    // The «السندات المسجلة» list: newest first, newest 30 per type unless the
+    // user asked for the full history (older vouchers stay reachable for edits).
+    setHistory(historyAll ? sorted : sorted.slice(0, 30));
   };
 
-  useEffect(() => { loadDrafts(); }, [type]);
+  useEffect(() => { loadDrafts(); }, [type, historyAll]);
 
   useEffect(() => {
     if (type !== "packing") return;
@@ -221,6 +233,90 @@ export default function Entry() {
     await applyAutoLink(lines);
   };
 
+  /** Put the form into "new voucher" state. */
+  const resetForm = () => {
+    setDate(todayISO()); setPartyId(""); setBatchNo(""); setOutBatchNo(""); setInvoiceNo("");
+    setSource(""); setNotes(""); setLossQty(0); setPackingCost(0); setLaborCost(0); setTransportCost(0);
+    setLines([blankLine()]); setLinks([]); setAutoLinkUnpacked(false); setAutoLinkMsg("");
+  };
+
+  /**
+   * Load a saved voucher into the form for correction. Posted vouchers are
+   * re-applied on save (old effect reversed, new effect applied); drafts are
+   * simply replaced.
+   */
+  const startEdit = async (v: Voucher) => {
+    if (!currentUser) return;
+    if (v.status === "posted" && !can(currentUser.role, "post")) { setMsg(t("entry_editPostedNeedPost")); return; }
+    if (v.status === "cancelled") return;
+    const vLines = await db.voucherLines.where("voucherId").equals(v.id).toArray();
+    setEditing(v);
+    setEditingLines(vLines);
+    setDate(v.date);
+    setPartyId(v.partyId ?? "");
+    setWarehouseId(v.warehouseId ?? "");
+    setLocation(v.location ?? "");
+    setBatchNo(v.batchNo ?? "");
+    setOutBatchNo(v.outBatchNo ?? "");
+    setInvoiceNo(v.invoiceNo ?? "");
+    setSource(v.source ?? "");
+    setNotes(v.notes ?? "");
+    setLossQty(v.lossQty ?? 0);
+    setPackingCost(v.packingCost ?? 0);
+    setLaborCost(v.laborCost ?? 0);
+    setTransportCost(v.transportCost ?? 0);
+    setLines(vLines.length > 0 ? vLines.map((l) => ({
+      itemId: l.itemId, size: l.size, packageType: l.packageType, qty: l.qty,
+      unitCost: l.unitCost ?? 0, extraUnitCost: l.extraUnitCost ?? 0,
+      unitSalePrice: l.unitSalePrice ?? 0, batchNo: l.batchNo ?? "",
+    })) : [blankLine()]);
+    setLinks([]);
+    setAutoLinkUnpacked(false);
+    setAutoLinkMsg("");
+    if (v.type === "packing") {
+      const links = await db.packingLinks.where("packingVoucherId").equals(v.id).toArray();
+      const resolved = await Promise.all(links.map(async (l) => {
+        let batchNo = l.key ? l.key.split("\u0000")[5] ?? "" : "";
+        if (!batchNo && l.receiptLineId) batchNo = (await db.voucherLines.get(l.receiptLineId))?.batchNo ?? "";
+        if (!batchNo) batchNo = (await db.vouchers.get(l.receiptVoucherId))?.batchNo ?? "";
+        return { receiptVoucherId: l.receiptVoucherId, receiptLineId: l.receiptLineId ?? "", batchNo, qty: l.qty, key: l.key };
+      }));
+      setLinks(resolved);
+    }
+    setMsg("");
+    // bring the form into view (it sits above the saved-vouchers list)
+    try { if (typeof window !== "undefined") window.scrollTo({ top: 0, behavior: "smooth" }); } catch { /* ignore */ }
+  };
+
+  const stopEdit = () => { setEditing(null); setEditingLines([]); resetForm(); setMsg(""); };
+
+  /** Cancel a posted voucher (reverses its stock effect) or remove a draft. */
+  const cancelOrDelete = async (v: Voucher) => {
+    if (!currentUser) return;
+    if (v.status === "posted" && !can(currentUser.role, "post")) { setMsg(t("entry_editPostedNeedPost")); return; }
+    const confirmText = v.status === "posted" ? t("entry_confirmCancel") : t("entry_confirmDelete");
+    try {
+      if (typeof window !== "undefined" && typeof window.confirm === "function" && !window.confirm(confirmText)) return;
+    } catch { /* jsdom without confirm() */ }
+    setListBusy(v.id);
+    try {
+      if (v.status === "posted") {
+        await cancelVoucher(v.id, currentUser.id);
+        setMsg(t("entry_cancelled"));
+      } else {
+        await deleteDraftVoucher(v.id, currentUser.id);
+        setMsg(t("entry_deleted"));
+      }
+      if (editing?.id === v.id) stopEdit();
+      await refreshHot();
+      await loadDrafts();
+    } catch (e) {
+      setMsg(e instanceof VoucherEditError ? e.message : t("msg_error"));
+    } finally {
+      setListBusy("");
+    }
+  };
+
   const nextNumber = async (tp: VoucherType) => {
     const prefix = tp === "receipt" ? "RCV" : tp === "packing" ? "PCK" : "DSB";
     const count = await db.vouchers.where("type").equals(tp).count();
@@ -266,11 +362,86 @@ export default function Entry() {
     }
   };
 
+  /** Build + persist an edit of the voucher currently open in the form. */
+  const saveEdit = async (v: Voucher, asDraft: boolean) => {
+    const check = await canModifyVoucher(v);
+    if (!check.ok) { setMsg(check.reason ?? t("msg_error")); return; }
+    const vLines: VoucherLine[] = lines
+      .filter((l) => l.itemId && Number(l.qty) > 0)
+      .map((l, i) => {
+        const prev = editingLines[i];
+        return {
+          id: prev?.id ?? uid("vl-"), voucherId: v.id, itemId: l.itemId, size: l.size,
+          packageType: l.packageType, qty: Number(l.qty), unitCost: Number(l.unitCost) || undefined,
+          extraUnitCost: Number(l.extraUnitCost) || undefined, unitSalePrice: Number(l.unitSalePrice) || undefined,
+          batchNo: l.batchNo || batchNo || undefined,
+        };
+      });
+    if (vLines.length === 0) { setMsg(t("msg_error")); return; }
+
+    // Packing links: auto-link when the box is ticked, otherwise keep what the
+    // user chose (re-resolved against the DB so it is never stale).
+    let effectiveLinks = links;
+    if (type === "packing" && autoLinkUnpacked) {
+      const auto = await runAutoLink(lines, true);
+      if (auto.length > 0) effectiveLinks = auto;
+    }
+
+    if (type === "packing") {
+      const plinksForCheck: PackingReceiptLink[] = effectiveLinks.map((l) => ({
+        id: uid("lk-"), packingVoucherId: v.id, receiptVoucherId: l.receiptVoucherId,
+        receiptLineId: l.receiptLineId, qty: l.qty, key: l.key,
+      }));
+      const receiptIds = [...new Set(plinksForCheck.map((l) => l.receiptVoucherId))];
+      const receiptLines: VoucherLine[] = [];
+      for (const rid of receiptIds) {
+        receiptLines.push(...(await db.voucherLines.where("voucherId").equals(rid).toArray()));
+      }
+      const ok = await validatePackingLinks(receiptLines, plinksForCheck);
+      if (!ok.ok) { setMsg(ok.errors[0] ?? t("msg_error")); return; }
+    }
+
+    const next: Voucher = {
+      ...v,
+      date, status: asDraft ? "draft" : "posted",
+      partyId: partyId || undefined, warehouseId: warehouseId || undefined, location,
+      batchNo: batchNo || undefined, outBatchNo: outBatchNo || undefined,
+      invoiceNo: invoiceNo || undefined, source: source || undefined, notes: notes || undefined,
+      lossQty: type === "packing" ? lossQty : undefined,
+      packingCost: type === "packing" ? packingCost : undefined,
+      laborCost: type === "packing" ? laborCost : undefined,
+      transportCost: type === "packing" ? transportCost : undefined,
+      updatedAt: Date.now(),
+    };
+    const plinks: PackingReceiptLink[] = type === "packing"
+      ? effectiveLinks.map((l) => ({
+        id: uid("lk-"), packingVoucherId: v.id, receiptVoucherId: l.receiptVoucherId,
+        receiptLineId: l.receiptLineId, qty: l.qty, key: l.key,
+      }))
+      : [];
+
+    await editVoucher({ voucher: next, lines: vLines, links: plinks }, currentUser?.id ?? "system");
+    await refreshHot();
+    setMsg(t("entry_updated"));
+    setEditing(null);
+    setEditingLines([]);
+    resetForm();
+    await loadDrafts();
+  };
+
   const save = async (asDraft: boolean) => {
     if (!currentUser) return;
     if (!can(currentUser.role, "entry")) { setMsg(t("msg_error")); return; }
     setSaving(true);
     try {
+      if (editing) {
+        try {
+          await saveEdit(editing, asDraft);
+        } catch (e) {
+          setMsg(e instanceof VoucherEditError ? e.message : t("msg_error"));
+        }
+        return;
+      }
       const number = await nextNumber(type);
       const voucher: Voucher = {
         id: uid("v-"), type, number, date, status: asDraft ? "draft" : "posted",
@@ -345,7 +516,7 @@ export default function Entry() {
       });
       refreshHot();
       setMsg(asDraft ? t("draft") : t("msg_posted"));
-      setLines([blankLine()]); setLinks([]); setNotes(""); setAutoLinkMsg("");
+      resetForm();
       await loadDrafts();
     } catch (e) {
       setMsg(t("msg_error"));
@@ -380,13 +551,32 @@ export default function Entry() {
       </h1>
       <Tabs
         active={type}
-        onChange={(id) => setType(id as VoucherType)}
+        onChange={(id) => {
+          if (editing) { setMsg(t("entry_typeLocked")); return; }
+          setType(id as VoucherType);
+        }}
         tabs={[
           { id: "receipt", label: t("entry_receipt"), icon: <IconReceipt size={14} /> },
           { id: "packing", label: t("entry_packing"), icon: <IconPackagePlus size={14} /> },
           { id: "disbursement", label: t("entry_disbursement"), icon: <IconTruck size={14} /> },
         ]}
       />
+
+      {editing && (
+        <Card className="animate-enter border-amber-500/40 bg-amber-500/5">
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <IconPencil size={15} className="text-amber-500" />
+            <span className="font-bold text-slate-700 dark:text-slate-100">
+              {t("entry_editing")}: {editing.number}
+            </span>
+            <Badge tone={editing.status === "posted" ? "ok" : "warn"}>{t(editing.status)}</Badge>
+            <span className="text-slate-500 dark:text-slate-400">{t("entry_editingHint")}</span>
+            <Btn variant="ghost" size="sm" className="ms-auto" icon={<IconX />} onClick={stopEdit} disabled={saving}>
+              {t("entry_cancelEdit")}
+            </Btn>
+          </div>
+        </Card>
+      )}
 
       <Card>
         <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
@@ -552,21 +742,58 @@ export default function Entry() {
         </Card>
       )}
 
-      {drafts.length > 0 && (
+      {history.length > 0 && (
         <Card>
           <h2 className="mb-2 flex items-center gap-1.5 text-sm font-bold text-slate-800 dark:text-slate-100">
-            <IconFilePen size={15} className="text-amber-500" />{t("draft")} · {t("entry_docStatus")}
+            <IconHistory size={15} className="text-teal-500" />{t("entry_history")}
+            <span className="text-[11px] font-normal text-slate-400">({num(history.length, locale)})</span>
+            <button
+              type="button"
+              onClick={() => setHistoryAll((x) => !x)}
+              className="ms-auto text-[11px] font-semibold text-teal-600 hover:underline dark:text-teal-400"
+            >
+              {historyAll ? t("entry_historyLatest") : t("entry_historyAll")}
+            </button>
           </h2>
-          <div className="space-y-1">
-            {drafts.map((d) => (
-              <div key={d.id} className="flex flex-wrap items-center gap-2 rounded-lg bg-slate-100 px-2.5 py-1.5 text-xs dark:bg-slate-800/50">
-                <span className="font-semibold text-slate-700 dark:text-slate-200">{d.number}</span>
-                <span className="text-slate-500">{d.date}</span>
-                <Badge tone="warn">{t("draft")}</Badge>
-                <Btn variant="teal" size="sm" className="ms-auto" icon={<IconCheckCheck />} onClick={() => postDraft(d)} disabled={saving}>{t("post")}</Btn>
-              </div>
-            ))}
+          <div className="scrollbar-thin max-h-96 space-y-1 overflow-y-auto">
+            {history.map((v) => {
+              const isDraft = v.status === "draft";
+              const isPosted = v.status === "posted";
+              const isEditing = editing?.id === v.id;
+              return (
+                <div
+                  key={v.id}
+                  className={`flex flex-wrap items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs transition-colors ${
+                    isEditing ? "bg-amber-500/15 dark:bg-amber-500/10" : "bg-slate-100 hover:bg-slate-200/70 dark:bg-slate-800/50 dark:hover:bg-slate-800"
+                  }`}
+                >
+                  <span className="font-semibold text-slate-700 dark:text-slate-200">{v.number}</span>
+                  <span className="text-slate-500">{v.date}</span>
+                  <span className="tabular-nums text-slate-500">{kg(qtyByVoucher[v.id] ?? 0, locale)}</span>
+                  <Badge tone={isPosted ? "ok" : isDraft ? "warn" : "bad"}>{t(v.status)}</Badge>
+                  <span className="ms-auto flex flex-wrap items-center gap-1.5">
+                    {isDraft && (
+                      <Btn variant="teal" size="sm" icon={<IconCheckCheck />} onClick={() => postDraft(v)} disabled={saving || listBusy === v.id}>{t("post")}</Btn>
+                    )}
+                    {(isDraft || (isPosted && can(currentUser?.role, "post"))) && (
+                      <Btn variant="ghost" size="sm" icon={<IconPencil />} onClick={() => void startEdit(v)} disabled={saving || listBusy === v.id}>{t("edit")}</Btn>
+                    )}
+                    {isPosted && can(currentUser?.role, "post") && (
+                      <Btn variant="ghost" size="sm" icon={<IconX />} onClick={() => void cancelOrDelete(v)} disabled={saving || listBusy === v.id}>{t("entry_cancelVoucher")}</Btn>
+                    )}
+                    {isDraft && (
+                      <Btn variant="ghost" size="sm" icon={<IconTrash />} onClick={() => void cancelOrDelete(v)} disabled={saving || listBusy === v.id}>{t("entry_deleteDraft")}</Btn>
+                    )}
+                  </span>
+                </div>
+              );
+            })}
           </div>
+        </Card>
+      )}
+      {history.length === 0 && !editing && (
+        <Card>
+          <Empty text={t("entry_noHistory")} icon={<IconHistory size={20} />} />
         </Card>
       )}
 
@@ -584,8 +811,13 @@ export default function Entry() {
       />
 
       <div className="sticky bottom-0 z-10 -mx-1 flex flex-wrap items-center gap-2 rounded-xl border-t border-slate-200/80 bg-white/90 px-1 py-2 backdrop-blur dark:border-slate-700/60 dark:bg-slate-950/80">
-        <Btn icon={<IconSave />} loading={saving} onClick={() => save(false)}>{t("save")} · {t("posted")}</Btn>
+        <Btn icon={<IconSave />} loading={saving} onClick={() => save(false)}>
+          {editing ? `${t("save")} · ${t("entry_editing")}` : `${t("save")} · ${t("posted")}`}
+        </Btn>
         <Btn variant="ghost" icon={<IconFilePen />} disabled={saving} onClick={() => save(true)}>{t("draft")}</Btn>
+        {editing && (
+          <Btn variant="ghost" icon={<IconX />} disabled={saving} onClick={stopEdit}>{t("entry_cancelEdit")}</Btn>
+        )}
         <ShareButton variant="ghost" action={shareDraft} />
         {msg && <Toast tone={msg === t("msg_error") ? "err" : "ok"}>{msg}</Toast>}
       </div>

@@ -83,6 +83,28 @@ jobs:
           ls -lh out/lulua-almahrah.apk
           sha256sum out/lulua-almahrah.apk > out/lulua-almahrah.apk.sha256
 
+      # Proves what the APK actually contains and that it is signed with the
+      # shared «lulua» key (so this build installs over the previous one).
+      - name: Verify APK (version + signing certificate)
+        run: |
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          BT="$(ls -d "$SDK"/build-tools/* 2>/dev/null | sort -V | tail -1)"
+          echo "build-tools: $BT"
+          AAPT2="$BT/aapt2"
+          APKSIGNER="$BT/apksigner"
+          echo "--- version ---"
+          "$AAPT2" dump badging out/lulua-almahrah.apk 2>/dev/null | grep -E "^package:" || true
+          echo "--- signing certificate ---"
+          "$APKSIGNER" verify --print-certs out/lulua-almahrah.apk | tee out/apk-signing.txt
+          # The certificate must match the committed key, otherwise updates break.
+          openssl x509 -in android/keystore/lulua-release.crt -noout -fingerprint -sha256 | sed 's/.*=//' | tr -d ':' | tr 'A-F' 'a-f' > out/expected.sha256
+          grep -i "SHA-256 digest" out/apk-signing.txt | head -1 | awk '{print tolower($NF)}' > out/actual.sha256 || true
+          echo "expected: $(cat out/expected.sha256)"
+          echo "actual:   $(cat out/actual.sha256)"
+          if [ -s out/actual.sha256 ] && ! diff -q out/expected.sha256 out/actual.sha256 >/dev/null; then
+            echo "::warning::APK is NOT signed with the shared lulua key — updates will not install in place."
+          fi
+
       - name: Upload artifact (every run)
         uses: actions/upload-artifact@v4
         with:
