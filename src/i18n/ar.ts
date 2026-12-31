@@ -1,7 +1,7 @@
 // Arabic strings (default). Keys mirror en.ts. RTL is driven by <html dir="rtl">.
 export const ar: Record<string, string> = {
   appName: "لؤلؤة المهرة",
-  version: "الإصدار 1.3.0",
+  version: "الإصدار 1.4.0",
   login: "تسجيل الدخول",
   pin: "الرقم السري",
   enterPin: "أدخل الرقم السري",
@@ -233,19 +233,33 @@ export const ar: Record<string, string> = {
   offline_ready: "التطبيق جاهز للعمل بلا إنترنت",
   offline_notReady: "لم يتم تجهيز النسخة دون اتصال بعد",
 
-  // Biometric / WebAuthn quick unlock
-  biometric_setup: "تفعيل الفتح ببصمة الجهاز",
-  biometric_remove: "إزالة بصمة الجهاز",
-  biometric_unlock: "فتح بالبصمة",
-  biometric_usePin: "الدخول بالرقم السري",
-  biometric_enabled: "الفتح بالبصمة مفعّل",
-  biometric_notSupported: "الجهاز لا يدعم الفتح بالبصمة",
-  biometric_needPin: "سجّل الدخول بالرقم السري أولاً",
-  biometric_registerPrompt: "تأكيد الهوية لتفعيل الفتح السريع",
-  biometric_verifyPrompt: "أكّد هويتك لفتح التطبيق",
-  biometric_failed: "تعذّر التحقق من البصمة",
-  biometric_ok: "تم التحقق",
-  biometric_removePrompt: "أكّد هويتك لإزالة البصمة",
+  // Security: PIN-only sign-in + PIN change (no biometric unlock in 1.4)
+  pin_change: "تغيير الرقم السري",
+  pin_current: "الرقم السري الحالي",
+  pin_new: "الرقم السري الجديد",
+  pin_confirm: "تأكيد الرقم السري الجديد",
+  pin_hint: "٤ أرقام أو أكثر",
+  pin_tooShort: "الرقم السري قصير جداً (٤ أرقام على الأقل)",
+  pin_mismatch: "الرقمان السريان غير متطابقين",
+  pin_wrongCurrent: "الرقم السري الحالي غير صحيح",
+  pin_changed: "تم تغيير الرقم السري",
+  pin_forUser: "المستخدم",
+  pin_adminReset: "إعادة تعيين بواسطة مدير النظام",
+  pin_changeOwnOnly: "يمكنك تغيير رقمك السري فقط، أو أن يغيّره مدير النظام.",
+  pin_securityNote: "الدخول إلى التطبيق بالرقم السري فقط — لا يوجد فتح بالبصمة. يمكنك تغيير الرقم السري من المستخدمون ← تغيير الرقم السري.",
+
+  // Excel import (reference data)
+  import_excel: "استيراد Excel",
+  import_hint: "اختر ملف Excel (.xlsx / .xls / .csv) يحتوي ورقة أصناف بأعمدة: الكود، الاسم، الباركود، الحجم، العبوة، الوحدة — أو ورقة موردين/عملاء. الصفوف الموجودة تُحدَّث ولا تتكرر.",
+  import_done: "تم الاستيراد",
+  import_failed: "تعذّر قراءة الملف — تأكد أنه ملف Excel صالح",
+  import_empty: "لم يُعثر على صفوف قابلة للاستيراد في الملف",
+  import_items: "الأصناف المضافة",
+  import_updated: "مُحدَّث",
+  import_skipped: "صفوف متجاهلة",
+  import_sheets: "الأوراق",
+  import_skippedSheets: "أوراق بلا بيانات",
+  import_visibleHint: "الأصناف الجديدة ظاهرة الآن في شاشة الإدخال والخلاصة والتقارير.",
 
   // Barcode scanner
   scan_title: "قراءة الباركود",
@@ -276,6 +290,7 @@ export const ar: Record<string, string> = {
   perf_vouchers: "السندات",
   perf_uiLoad: "زمن تحميل البيانات",
   perf_nav: "نقل الصفحات",
+  perf_copied: "تم النسخ",
   perf_copy: "نسخ التقرير",
   perf_reset: "تصفير القياسات",
   perf_clear: "تفريغ الذاكرة",

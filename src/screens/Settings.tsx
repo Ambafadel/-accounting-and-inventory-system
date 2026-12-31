@@ -3,10 +3,11 @@ import { useI18n } from "@/i18n";
 import { useSession, can } from "@/store/session";
 import { db } from "@/db/schema";
 import { uid, num, money, date, datetime } from "@/lib/format";
-import { hashPin, randomSalt, maskToken } from "@/domain/security";
+import { hashPin, randomSalt, maskToken, verifyPin } from "@/domain/security";
 import { enqueue, pendingCount, syncCycle, syncConfig, outboxSummary, pullRemote, retryErrors } from "@/domain/sync";
 import { closePeriod, reopenPeriod } from "@/domain/closure";
-import { exportExcel, importExcel, downloadJson } from "@/lib/export";
+import { exportExcel, downloadJson } from "@/lib/export";
+import { importWorkbook, applyImport, importedTotal, type ImportApplyResult, type ImportMapping } from "@/lib/importExcel";
 import ShareButton from "@/components/ShareButton";
 import { shareText } from "@/lib/share";
 import { Card, Tabs, Btn, Field, Input, Select, Badge, Empty, Kpi, Toast, Skeleton } from "@/components/ui";
@@ -14,13 +15,12 @@ import {
   IconSettings, IconWarehouse, IconUsers, IconCalculator, IconDatabase, IconCloud, IconSave, IconUserPlus,
   IconKey, IconUpload, IconDownload, IconRefresh, IconClock, IconLock, IconCircleCheck, IconAlert, IconExcel,
   IconImagePlus, IconTrash, IconRocket, IconFingerprint, IconGauge, IconCloudDownload, IconWifi, IconWifiOff,
-  IconTimer, IconZap, IconActivity, IconCpu,
+  IconTimer, IconZap, IconActivity, IconCpu, IconX,
 } from "@/components/icons";
-import { refreshHot, setFacility, refreshFacility, useData } from "@/store/data";
+import { refreshHot, refreshReference, setFacility, refreshFacility, useData } from "@/store/data";
 import { processLogoFile } from "@/lib/logo";
 import BrandMark from "@/components/BrandMark";
 import { usePwa } from "@/lib/pwa";
-import * as bio from "@/lib/biometric";
 import { usePerf, startFps, resetPerf, memoryInfo, domNodeCount, perfReport, rateLcp, rateCls, rateInp, rateFps, type Rating } from "@/lib/perf";
 import type { AccountingPeriod, AppSettings, Facility, JournalEntry, Party, User, Role } from "@/types";
 
@@ -36,10 +36,13 @@ export default function Settings() {
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [pending, setPending] = useState(0);
   const [syncMsg, setSyncMsg] = useState("");
-  const [busy, setBusy] = useState<"" | "backup" | "import" | "sync" | "logo" | "pull">("");
+  const [busy, setBusy] = useState<"" | "backup" | "import" | "sync" | "logo" | "pull" | "pin">("");
   const [toast, setToast] = useState<{ tone: "ok" | "warn" | "err"; text: string } | null>(null);
   const [loaded, setLoaded] = useState(false);
   const [newUser, setNewUser] = useState({ username: "", displayName: "", pin: "", role: "data_entry" as Role });
+  // «تغيير الرقم السري»: the signed-in user (or an admin for another user)
+  // proves the current PIN, then sets a new one (re-hashed with a fresh salt).
+  const [pinForm, setPinForm] = useState<{ userId: string; current: string; next: string; confirm: string }>({ userId: "", current: "", next: "", confirm: "" });
   const [reopenReason, setReopenReason] = useState("");
   const [je, setJe] = useState({ description: "", debit: 0, credit: 0, account: "cash" });
   const fileRef = useRef<HTMLInputElement>(null);
@@ -48,9 +51,9 @@ export default function Settings() {
   // changes when the user commits them.
   const [logoBusy, setLogoBusy] = useState(false);
   const [outbox, setOutbox] = useState({ pending: 0, error: 0, synced: 0 });
-  const [bioSupported, setBioSupported] = useState(false);
-  const [bioBinding, setBioBinding] = useState(() => bio.loadBinding());
-  const [bioBusy, setBioBusy] = useState(false);
+  // Result of the last Excel import — shown under the reference-data buttons.
+  const [importReport, setImportReport] = useState<{ mapping: ImportMapping; result: ImportApplyResult } | null>(null);
+  const [importError, setImportError] = useState("");
   const [syncLast, setSyncLast] = useState<{ at: number; pushed: number; pulled: number; conflicts: number; mode: string } | null>(null);
   const pwaCanInstall = usePwa((s) => s.canInstall);
   const pwaInstalled = usePwa((s) => s.installed);
@@ -74,7 +77,6 @@ export default function Settings() {
     });
     pendingCount().then(setPending);
     outboxSummary().then(setOutbox);
-    bio.available().then(setBioSupported);
   };
   useEffect(load, []);
 
@@ -183,41 +185,48 @@ export default function Settings() {
     }
   };
 
-  // ---- biometric quick unlock (WebAuthn platform authenticator) ----
-  const enableBiometric = async () => {
-    if (!currentUser) { flash("warn", t("biometric_needPin")); return; }
-    setBioBusy(true);
+  // ---- change PIN (Settings → Users) -------------------------------------
+  // The signed-in user changes their own PIN; an admin may also reset another
+  // user's PIN without knowing the old one. Either way the stored hash is
+  // re-computed with a fresh salt (the plain PIN is never stored).
+  const changePin = async () => {
+    const targetId = pinForm.userId || currentUser?.id || "";
+    const target = users.find((u) => u.id === targetId);
+    if (!target) { flash("warn", t("msg_error")); return; }
+    const isSelf = !!currentUser && target.id === currentUser.id;
+    const nextPin = pinForm.next.trim();
+    if (nextPin.length < 4) { flash("warn", t("pin_tooShort")); return; }
+    if (nextPin !== pinForm.confirm.trim()) { flash("warn", t("pin_mismatch")); return; }
+    setBusy("pin");
     try {
-      const r = await bio.register(
-        { id: currentUser.id, username: currentUser.username, displayName: currentUser.displayName },
-        { reason: t("biometric_registerPrompt"), cancel: t("cancel") },
-      );
-      if (r.ok) {
-        setBioBinding(r.value);
-        flash("ok", t("biometric_enabled"));
-      } else {
-        flash(r.error === "unsupported" ? "warn" : "err", t(r.error === "unsupported" ? "biometric_notSupported" : "biometric_failed"));
+      if (isSelf) {
+        // Prove the current PIN before changing it.
+        const ok = await verifyPin(pinForm.current, target.pinSalt, target.pinHash);
+        if (!ok) { flash("err", t("pin_wrongCurrent")); return; }
+      } else if (!can(currentUser?.role, "admin")) {
+        flash("err", t("settings_security")); return;
       }
+      const salt = randomSalt();
+      const updated: User = { ...target, pinSalt: salt, pinHash: await hashPin(nextPin, salt) };
+      await db.users.put(updated);
+      try {
+        await enqueue("users", updated.id, "upsert", updated);
+        setOutbox(await outboxSummary());
+      } catch { /* outbox is best-effort */ }
+      await db.audit.put({
+        id: uid("au-"), at: Date.now(), userId: currentUser?.id ?? "system", action: "pin_change",
+        entity: "users", entityId: updated.id,
+        detail: isSelf ? "changed own PIN" : `admin reset PIN for ${updated.username}`,
+      });
+      // Keep the in-memory session in step when the signed-in user changed it.
+      if (isSelf) useSession.setState({ currentUser: updated });
+      setPinForm({ userId: "", current: "", next: "", confirm: "" });
+      flash("ok", t("pin_changed"));
+      load();
+    } catch {
+      flash("err", t("msg_error"));
     } finally {
-      setBioBusy(false);
-    }
-  };
-
-  const disableBiometric = async () => {
-    const binding = bio.loadBinding();
-    if (!binding) return;
-    setBioBusy(true);
-    try {
-      const r = await bio.verify(binding.userId, { reason: t("biometric_removePrompt"), cancel: t("cancel") });
-      if (!r.ok && r.error !== "none") {
-        flash(r.error === "unsupported" ? "warn" : "err", t(r.error === "unsupported" ? "biometric_notSupported" : "biometric_failed"));
-        return;
-      }
-      bio.clearBinding();
-      setBioBinding(null);
-      flash("ok", t("msg_saved"));
-    } finally {
-      setBioBusy(false);
+      setBusy("");
     }
   };
 
@@ -267,29 +276,30 @@ export default function Settings() {
     }
   };
 
-  // Import items from Excel in chunks so a big sheet never blocks the UI thread.
+  // Import from Excel: parse → map → upsert (items / suppliers / customers),
+  // then refresh the shared cache so every screen sees the new rows at once.
+  // A report is kept on screen so the user can confirm what was imported.
   const importFile = async (file: File) => {
     setBusy("import");
+    setImportError("");
+    setImportReport(null);
     try {
-      const sheets = await importExcel(file);
-      const rows = sheets["Items"] ?? sheets[Object.keys(sheets)[0]] ?? [];
-      const items: import("@/types").Item[] = [];
-      for (const r of rows) {
-        const code = String(r.code ?? r.Code ?? "").trim();
-        const name = String(r.name ?? r.Name ?? "").trim();
-        if (!code || !name) continue;
-        items.push({ id: uid("it-"), code, name, barcode: String(r.barcode ?? ""), unit: "kg", createdAt: Date.now() });
+      const mapping = await importWorkbook(file);
+      if (mapping.rows.length === 0) {
+        setImportError(t("import_empty"));
+        flash("warn", t("import_empty"));
+        return;
       }
-      const CHUNK = 200;
-      for (let i = 0; i < items.length; i += CHUNK) {
-        await db.items.bulkPut(items.slice(i, i + CHUNK));
-        await new Promise((r) => setTimeout(r, 0)); // yield to the UI thread
-      }
-      await refreshHot();
-      flash("ok", `${t("msg_saved")} · ${items.length}`);
-      load();
-    } catch {
-      flash("err", t("msg_error"));
+      const result = await applyImport(mapping);
+      await refreshReference();
+      setImportReport({ mapping, result });
+      const total = importedTotal(result);
+      flash(result.skipped > 0 && total === 0 ? "warn" : "ok", `${t("import_done")} · ${num(total, locale)}`);
+    } catch (e) {
+      setImportError(t("import_failed"));
+      flash("err", t("import_failed"));
+      // Keep the reason in the console for debugging (never shown raw to users).
+      console.warn("excel import failed", e);
     } finally {
       setBusy("");
       if (fileRef.current) fileRef.current.value = "";
@@ -429,17 +439,89 @@ export default function Settings() {
           <Btn icon={<IconUserPlus />} onClick={addUser}>{t("settings_newUser")}</Btn>
           <div className="stagger mt-3 space-y-1">
             {users.map((u) => (
-              <div key={u.id} className="flex items-center gap-2 rounded-lg bg-slate-100 px-2.5 py-1.5 text-xs dark:bg-slate-800/50">
+              <div key={u.id} className="flex flex-wrap items-center gap-2 rounded-lg bg-slate-100 px-2.5 py-1.5 text-xs dark:bg-slate-800/50">
                 <span className="flex h-6 w-6 items-center justify-center rounded-full bg-teal-600/15 text-[10px] font-bold text-teal-600 dark:text-teal-300">
                   {u.displayName.slice(0, 1)}
                 </span>
                 <span className="font-semibold text-slate-700 dark:text-slate-200">{u.displayName}</span>
                 <span className="text-slate-400">{u.username}</span>
                 <Badge tone={u.role === "admin" ? "warn" : "info"}>{t(`role_${u.role}`)}</Badge>
-                <span className="ms-auto text-slate-500">{date(u.createdAt, locale)}</span>
+                <span className="text-slate-500">{date(u.createdAt, locale)}</span>
+                {(u.id === currentUser?.id || can(currentUser?.role, "admin")) && (
+                  <Btn
+                    variant="ghost" size="sm" icon={<IconKey />} className="ms-auto"
+                    onClick={() => setPinForm({ userId: u.id, current: "", next: "", confirm: "" })}
+                  >
+                    {t("pin_change")}
+                  </Btn>
+                )}
               </div>
             ))}
           </div>
+        </Card>
+      )}
+
+      {loaded && tab === "users" && (
+        <Card className="animate-enter">
+          <h2 className="mb-2 flex items-center gap-1.5 text-sm font-bold text-slate-800 dark:text-slate-100">
+            <IconKey size={15} className="text-teal-500" />{t("pin_change")}
+          </h2>
+          {(() => {
+            const targetId = pinForm.userId || currentUser?.id || "";
+            const target = users.find((u) => u.id === targetId);
+            const isSelf = !!currentUser && target?.id === currentUser.id;
+            const admin = can(currentUser?.role, "admin");
+            if (!target) return <Empty text={t("empty")} />;
+            if (!isSelf && !admin) {
+              return <p className="text-[11px] text-slate-500">{t("pin_changeOwnOnly")}</p>;
+            }
+            return (
+              <>
+                <div className="mb-2 flex flex-wrap items-center gap-2 text-xs">
+                  <span className="text-slate-500">{t("pin_forUser")}:</span>
+                  <Select
+                    value={targetId}
+                    onChange={(e) => setPinForm({ userId: e.target.value, current: "", next: "", confirm: "" })}
+                    className="w-auto"
+                  >
+                    {users
+                      .filter((u) => u.id === currentUser?.id || admin)
+                      .map((u) => (
+                        <option key={u.id} value={u.id}>{u.displayName} ({u.username})</option>
+                      ))}
+                  </Select>
+                  {!isSelf && <Badge tone="warn">{t("pin_adminReset")}</Badge>}
+                </div>
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                  {isSelf && (
+                    <Field label={t("pin_current")}>
+                      <Input
+                        name="pin-current" type="password" inputMode="numeric" autoComplete="current-password"
+                        value={pinForm.current}
+                        onChange={(e) => setPinForm({ ...pinForm, current: e.target.value })}
+                      />
+                    </Field>
+                  )}
+                  <Field label={t("pin_new")} hint={t("pin_hint")}>
+                    <Input
+                      name="pin-new" type="password" inputMode="numeric" autoComplete="new-password"
+                      value={pinForm.next}
+                      onChange={(e) => setPinForm({ ...pinForm, next: e.target.value })}
+                    />
+                  </Field>
+                  <Field label={t("pin_confirm")}>
+                    <Input
+                      name="pin-confirm" type="password" inputMode="numeric" autoComplete="new-password"
+                      value={pinForm.confirm}
+                      onChange={(e) => setPinForm({ ...pinForm, confirm: e.target.value })}
+                      onKeyDown={(e) => e.key === "Enter" && changePin()}
+                    />
+                  </Field>
+                </div>
+                <Btn className="mt-2" icon={<IconKey />} loading={busy === "pin"} onClick={changePin}>{t("pin_change")}</Btn>
+              </>
+            );
+          })()}
         </Card>
       )}
 
@@ -518,19 +600,61 @@ export default function Settings() {
       )}
 
       {loaded && tab === "reference" && (
-        <Card className="animate-enter">
-          <div className="flex flex-wrap gap-2">
-            <Btn variant="teal" icon={<IconExcel />} onClick={() => { void referenceExport(false); }}>{t("export")} Excel</Btn>
-            <Btn variant="ghost" icon={<IconUpload />} loading={busy === "import"} onClick={() => fileRef.current?.click()}>{t("add")} Excel</Btn>
-            <input ref={fileRef} type="file" accept=".xlsx,.xls" className="hidden" onChange={(e) => e.target.files?.[0] && importFile(e.target.files[0])} />
-            <Btn variant="ghost" icon={<IconDownload />} loading={busy === "backup"} onClick={backup}>{t("settings_backup")}</Btn>
-            <ShareButton
-              label={t("share")}
-              action={async () => referenceExport(true)}
-            />
-          </div>
-          <p className="mt-2 text-[11px] text-slate-500">{t("ref_items")} · {t("ref_suppliers")} · {t("ref_customers")} · {t("ref_barcodes")}</p>
-        </Card>
+        <div className="animate-enter space-y-4">
+          <Card>
+            <div className="flex flex-wrap gap-2">
+              <Btn variant="teal" icon={<IconExcel />} onClick={() => { void referenceExport(false); }}>{t("export")} Excel</Btn>
+              <Btn variant="ghost" icon={<IconUpload />} loading={busy === "import"} onClick={() => fileRef.current?.click()}>{t("import_excel")}</Btn>
+              <input
+                ref={fileRef} type="file" accept=".xlsx,.xls,.csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel,text/csv"
+                className="hidden" onChange={(e) => e.target.files?.[0] && importFile(e.target.files[0])}
+              />
+              <Btn variant="ghost" icon={<IconDownload />} loading={busy === "backup"} onClick={backup}>{t("settings_backup")}</Btn>
+              <ShareButton
+                label={t("share")}
+                action={async () => referenceExport(true)}
+              />
+            </div>
+            <p className="mt-2 text-[11px] text-slate-500">{t("ref_items")} · {t("ref_suppliers")} · {t("ref_customers")} · {t("ref_barcodes")}</p>
+            <p className="mt-1 text-[11px] text-slate-400">{t("import_hint")}</p>
+          </Card>
+
+          {importError && (
+            <Card className="border-rose-500/30">
+              <p className="flex items-center gap-1.5 text-xs font-semibold text-rose-600 dark:text-rose-300">
+                <IconAlert size={14} />{importError}
+              </p>
+            </Card>
+          )}
+
+          {importReport && (
+            <Card>
+              <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                <h2 className="flex items-center gap-1.5 text-sm font-bold text-slate-800 dark:text-slate-100">
+                  <IconCircleCheck size={15} className="text-teal-500" />{t("import_done")}
+                </h2>
+                <Btn variant="ghost" size="sm" icon={<IconX />} onClick={() => setImportReport(null)}>{t("close")}</Btn>
+              </div>
+              <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                <Kpi tone="teal" label={t("import_items")} value={num(importReport.result.itemsAdded, locale)} sub={`+ ${num(importReport.result.itemsUpdated, locale)} ${t("import_updated")}`} />
+                <Kpi tone="sky" label={t("ref_suppliers")} value={num(importReport.result.suppliersAdded, locale)} sub={`+ ${num(importReport.result.suppliersUpdated, locale)} ${t("import_updated")}`} />
+                <Kpi tone="violet" label={t("ref_customers")} value={num(importReport.result.customersAdded, locale)} sub={`+ ${num(importReport.result.customersUpdated, locale)} ${t("import_updated")}`} />
+                <Kpi tone={importReport.result.skipped > 0 ? "amber" : "teal"} label={t("import_skipped")} value={num(importReport.result.skipped, locale)} />
+              </div>
+              <p className="mt-3 text-[11px] text-slate-500">
+                {t("import_sheets")}: {importReport.mapping.sheets.join(" · ") || "—"}
+              </p>
+              {importReport.mapping.skippedSheets.length > 0 && (
+                <p className="mt-1 text-[11px] text-amber-600 dark:text-amber-300">
+                  {t("import_skippedSheets")}: {importReport.mapping.skippedSheets.join(" · ")}
+                </p>
+              )}
+              {importReport.result.itemsAdded + importReport.result.itemsUpdated > 0 && (
+                <p className="mt-2 text-[11px] text-teal-600 dark:text-teal-400">{t("import_visibleHint")}</p>
+              )}
+            </Card>
+          )}
+        </div>
       )}
 
       {loaded && tab === "sync" && (() => {
@@ -605,26 +729,17 @@ export default function Settings() {
             <p className="mt-2 text-[11px] text-slate-500">{t("install_iosHint")}</p>
           </Card>
 
-          {/* Device-biometric quick unlock (WebAuthn platform authenticator) */}
+          {/* Security: PIN-only sign-in (no biometric unlock in this build) */}
           <Card>
             <h2 className="mb-2 flex items-center gap-1.5 text-sm font-bold text-slate-800 dark:text-slate-100">
-              <IconFingerprint size={15} className="text-teal-500" />{t("biometric_setup")}
+              <IconFingerprint size={15} className="text-teal-500" />{t("settings_security")}
             </h2>
-            <div className="flex flex-wrap items-center gap-2">
-              {bioBinding ? (
-                <>
-                  <Badge tone="ok" icon={<IconCircleCheck size={12} />}>{t("biometric_enabled")}</Badge>
-                  <span className="text-xs text-slate-500">{bioBinding.displayName}</span>
-                  <Btn variant="ghost" icon={<IconTrash />} loading={bioBusy} onClick={disableBiometric}>{t("biometric_remove")}</Btn>
-                </>
-              ) : (
-                <Btn icon={<IconFingerprint />} loading={bioBusy} disabled={!bioSupported || !currentUser} onClick={enableBiometric}>
-                  {t("biometric_setup")}
-                </Btn>
-              )}
+            <p className="text-xs leading-relaxed text-slate-600 dark:text-slate-300">{t("pin_securityNote")}</p>
+            <div className="mt-2">
+              <Btn variant="ghost" icon={<IconKey />} onClick={() => { setTab("users"); setPinForm({ userId: currentUser?.id ?? "", current: "", next: "", confirm: "" }); }}>
+                {t("pin_change")}
+              </Btn>
             </div>
-            {!bioSupported && <p className="mt-2 text-[11px] text-slate-500">{t("biometric_notSupported")}</p>}
-            <p className="mt-2 text-[11px] text-slate-500">{t("settings_security")} · PIN: 1234</p>
           </Card>
         </div>
       )}
@@ -731,7 +846,7 @@ function PerfPanel() {
           </div>
         )}
         <div className="mt-3 flex flex-wrap items-center gap-2">
-          <Btn variant="teal" size="sm" icon={<IconSave />} onClick={copyReport}>{copied ? t("biometric_ok") : t("perf_copy")}</Btn>
+          <Btn variant="teal" size="sm" icon={<IconSave />} onClick={copyReport}>{copied ? t("perf_copied") : t("perf_copy")}</Btn>
           <ShareButton
             size="sm"
             variant="ghost"

@@ -1,7 +1,7 @@
 // English strings (LTR). Mirrors ar.ts.
 export const en: Record<string, string> = {
   appName: "Lulua Al-Mahrah",
-  version: "v1.3.0",
+  version: "v1.4.0",
   login: "Login",
   pin: "PIN",
   enterPin: "Enter your PIN",
@@ -233,19 +233,33 @@ export const en: Record<string, string> = {
   offline_ready: "Offline copy is ready",
   offline_notReady: "Offline copy is not ready yet",
 
-  // Biometric / WebAuthn quick unlock
-  biometric_setup: "Enable device-biometric unlock",
-  biometric_remove: "Remove device biometric",
-  biometric_unlock: "Unlock with biometrics",
-  biometric_usePin: "Use PIN instead",
-  biometric_enabled: "Biometric unlock is enabled",
-  biometric_notSupported: "This device does not support biometric unlock",
-  biometric_needPin: "Sign in with your PIN first",
-  biometric_registerPrompt: "Confirm identity to enable quick unlock",
-  biometric_verifyPrompt: "Confirm identity to unlock the app",
-  biometric_failed: "Biometric verification failed",
-  biometric_ok: "Verified",
-  biometric_removePrompt: "Confirm identity to remove biometric",
+  // Security: PIN-only sign-in + PIN change (no biometric unlock in 1.4)
+  pin_change: "Change PIN",
+  pin_current: "Current PIN",
+  pin_new: "New PIN",
+  pin_confirm: "Confirm new PIN",
+  pin_hint: "4 digits or more",
+  pin_tooShort: "PIN is too short (at least 4 digits)",
+  pin_mismatch: "The two PINs do not match",
+  pin_wrongCurrent: "The current PIN is incorrect",
+  pin_changed: "PIN changed",
+  pin_forUser: "User",
+  pin_adminReset: "Reset by an administrator",
+  pin_changeOwnOnly: "You can only change your own PIN, or an administrator can change it.",
+  pin_securityNote: "Sign-in is PIN-only — there is no biometric unlock. You can change your PIN from Users → Change PIN.",
+
+  // Excel import (reference data)
+  import_excel: "Import Excel",
+  import_hint: "Pick an Excel file (.xlsx / .xls / .csv) with an items sheet (Code, Name, Barcode, Size, Package, Unit) or a suppliers/customers sheet. Existing rows are updated, never duplicated.",
+  import_done: "Imported",
+  import_failed: "Could not read the file — make sure it is a valid Excel file",
+  import_empty: "No importable rows were found in the file",
+  import_items: "Items added",
+  import_updated: "updated",
+  import_skipped: "Rows skipped",
+  import_sheets: "Sheets",
+  import_skippedSheets: "Sheets with no data",
+  import_visibleHint: "The new items are now visible in Entry, Summary and Reports.",
 
   // Barcode scanner
   scan_title: "Scan barcode",
@@ -276,6 +290,7 @@ export const en: Record<string, string> = {
   perf_vouchers: "Vouchers",
   perf_uiLoad: "Data load time",
   perf_nav: "Page navigation",
+  perf_copied: "Copied",
   perf_copy: "Copy report",
   perf_reset: "Reset measurements",
   perf_clear: "Release memory",

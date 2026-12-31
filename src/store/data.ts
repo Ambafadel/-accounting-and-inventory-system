@@ -110,6 +110,18 @@ export async function refreshFacility(): Promise<Facility | null> {
   return facility;
 }
 
+/** Re-read reference data (items / parties / lists) after an Excel import. */
+export async function refreshReference(): Promise<void> {
+  const [items, parties, sizes, packages, warehouses] = await Promise.all([
+    db.items.toArray(),
+    db.parties.toArray(),
+    db.sizes.toArray(),
+    db.packages.toArray(),
+    db.warehouses.toArray(),
+  ]);
+  useData.setState({ items, parties, sizes, packages, warehouses });
+}
+
 /** Reload only what changed after a voucher post / count approval. */
 export async function refreshHot(): Promise<void> {
   const [vouchers, lines, inventory, batches, alerts] = await Promise.all([

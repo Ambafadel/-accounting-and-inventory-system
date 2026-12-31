@@ -52,20 +52,6 @@ export async function exportExcel(
   return deliver(name, mimeFor(name), bytes, opts?.title);
 }
 
-// Excel import: returns sheet name -> rows (objects). Formulas are read as
-// values; the original workbook format is preserved on re-export.
-export async function importExcel(file: File): Promise<Record<string, Record<string, unknown>[]>> {
-  const buf = await file.arrayBuffer();
-  const wb = XLSX.read(buf, { type: "array" });
-  const out: Record<string, Record<string, unknown>[]> = {};
-  for (const name of wb.SheetNames) {
-    out[name] = XLSX.utils.sheet_to_json<Record<string, unknown>>(wb.Sheets[name], {
-      defval: "",
-    });
-  }
-  return out;
-}
-
 /**
  * Brand block for exported documents: the facility (name, description, logo,
  * location, phone) plus the signed-in system user, read from the shared

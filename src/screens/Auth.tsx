@@ -6,10 +6,13 @@ import { verifyPin } from "@/domain/security";
 import { Input, Btn, Field, Card, Toast } from "@/components/ui";
 import BrandMark from "@/components/BrandMark";
 import { useData } from "@/store/data";
-import * as bio from "@/lib/biometric";
-import { IconFingerprint, IconLock, IconUsers, IconKey, IconLanguages, IconCircleAlert } from "@/components/icons";
+import { IconLock, IconUsers, IconKey, IconLanguages } from "@/components/icons";
 import type { Facility, User } from "@/types";
 
+// Sign-in is PIN-only by design: the app never opens with the device
+// fingerprint / face / pattern even on phones that support it. The PIN is
+// verified against the salted SHA-256 hash stored for the selected user, and
+// can be changed from Settings → Users after signing in.
 export default function Auth() {
   const { t, locale, setLocale } = useI18n();
   const { currentUser, locked, login, unlock } = useSession();
@@ -18,10 +21,6 @@ export default function Auth() {
   const [pin, setPin] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
-  const [bioBusy, setBioBusy] = useState(false);
-  const [bioError, setBioError] = useState("");
-  const [binding, setBinding] = useState(() => bio.loadBinding());
-  const [bioAvailable, setBioAvailable] = useState(false);
   const [facility, setFacility] = useState<Facility | null>(null);
   const storeFacility = useData((s) => s.facility);
   const pinRef = useRef<HTMLInputElement>(null);
@@ -31,12 +30,11 @@ export default function Auth() {
       const active = u.filter((x) => x.active);
       setUsers(active);
       // Cold start: pre-select the user who signed in last on this device so
-      // the fingerprint prompt / PIN entry lands on the right profile.
+      // PIN entry lands on the right profile.
       const last = lastUserId();
       if (last && active.some((x) => x.id === last)) setSelected((cur) => cur || last);
     });
     db.facilities.toArray().then((f) => setFacility(f[0] ?? null));
-    bio.available().then(setBioAvailable);
   }, []);
 
   // The facility brand (logo + name) is what the login card shows.
@@ -65,50 +63,6 @@ export default function Auth() {
     setLocale(u.locale ?? locale);
     if (locked && currentUser) unlock();
   };
-
-  // Quick unlock: the device's biometric prompt (native plugin on the Android
-  // app, WebAuthn platform authenticator in the browser) asserts presence for
-  // the bound user, and we release the session without typing the PIN.
-  const unlockWithBiometric = async () => {
-    if (bioBusy || !binding) return;
-    setBioBusy(true);
-    setBioError("");
-    try {
-      const r = await bio.verify(binding.userId, {
-        reason: t("biometric_verifyPrompt"),
-        cancel: t("biometric_usePin"),
-      });
-      if (!r.ok) {
-        if (r.error === "cancelled") return; // user chose the PIN instead
-        setBioError(t(r.error === "unsupported" ? "biometric_notSupported" : "biometric_failed"));
-        return;
-      }
-      const u = users.find((x) => x.id === r.value.userId);
-      if (!u) { setBioError(t("msg_error")); return; }
-      login(u);
-      setLocale(u.locale ?? locale);
-      if (locked && currentUser) unlock();
-    } finally {
-      setBioBusy(false);
-    }
-  };
-
-  // «فتح التطبيق عن طريق البصمة»: inside the Android/iOS app the OS prompt is
-  // raised automatically as soon as the app opens (or the lock screen shows) —
-  // the PIN form stays right there as the fallback. In a browser WebAuthn
-  // requires a user gesture, so there the user taps «فتح بالبصمة» instead.
-  const autoPrompted = useRef(false);
-  const bioRef = useRef(unlockWithBiometric);
-  bioRef.current = unlockWithBiometric;
-  useEffect(() => {
-    if (autoPrompted.current) return;
-    if (!bio.isNative()) return;
-    if (!binding || !bioAvailable || users.length === 0) return;
-    autoPrompted.current = true;
-    // Let the WebView finish its first paint before the OS prompt takes over.
-    const timer = setTimeout(() => { void bioRef.current(); }, 350);
-    return () => clearTimeout(timer);
-  }, [binding, bioAvailable, users]);
 
   return (
     <div className="flex min-h-[70vh] items-center justify-center">
@@ -158,13 +112,6 @@ export default function Auth() {
             </div>
           )}
           <Btn onClick={submit} className="w-full" loading={busy} icon={<IconLock />}>{t("unlock")}</Btn>
-          {binding && bioAvailable && (
-            <Btn variant="teal" onClick={unlockWithBiometric} className="w-full" loading={bioBusy} icon={<IconFingerprint />}>
-              {t("biometric_unlock")}
-            </Btn>
-          )}
-          {bioError && <Toast tone="warn">{bioError}</Toast>}
-          {!binding && <p className="flex items-center justify-center gap-1 text-center text-[10px] text-slate-400"><IconFingerprint size={11} />{t("biometric_setup")}</p>}
           <button
             onClick={() => setLocale(locale === "ar" ? "en" : "ar")}
             className="flex w-full items-center justify-center gap-1.5 rounded-xl bg-slate-100 py-2 text-xs font-semibold text-slate-700 transition-colors hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-slate-700"
@@ -172,9 +119,6 @@ export default function Auth() {
             <IconLanguages size={14} />
             {locale === "ar" ? "English" : "العربية"}
           </button>
-          <p className="flex items-center justify-center gap-1 text-center text-[10px] text-slate-500">
-            <IconCircleAlert size={11} /> PIN تجريبي: 1234 لجميع المستخدمين
-          </p>
         </div>
       </Card>
     </div>
