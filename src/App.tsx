@@ -5,6 +5,7 @@ import { useSession } from "@/store/session";
 import { seedIfEmpty } from "@/lib/seed";
 import { useData } from "@/store/data";
 import { initPerf, recordNav } from "@/lib/perf";
+import * as bio from "@/lib/biometric";
 import TopBar from "@/components/TopBar";
 import BottomNav from "@/components/BottomNav";
 import Toaster from "@/components/Toaster";
@@ -40,9 +41,44 @@ function Shell() {
       .then(() => setReady(true));
   }, [load]);
 
-  // The session is never re-locked from the background and never unlocked by
-  // the device fingerprint/face: signing in (or unlocking with «قفل») is
-  // always a PIN entry on the Auth screen.
+  // Re-lock after the app was left in the background for a while, so opening
+  // it again asks for the fingerprint (or the PIN). The OS biometric prompt
+  // and the share sheet briefly background the app; those are ignored.
+  // Biometric unlock can be switched off in Settings → التطبيق والأمان.
+  useEffect(() => {
+    let hiddenAt = 0;
+    const shouldLock = async () => {
+      if (!hiddenAt) return;
+      const away = Date.now() - hiddenAt;
+      hiddenAt = 0;
+      if (away < 60_000) return; // short hop (share sheet, notification) → stay unlocked
+      if (bio.isPromptActive() || bio.sincePromptEnded() < 3000) return;
+      if (!bio.enabled()) return;
+      if (!useSession.getState().currentUser) return;
+      if (bio.isNative()) {
+        if (!(await bio.available())) return;
+      } else if (!bio.loadBinding()) {
+        return;
+      }
+      useSession.getState().lock();
+    };
+    const onState = (active: boolean) => {
+      if (!active) { hiddenAt = Date.now(); return; }
+      void shouldLock();
+    };
+
+    if (bio.isNative()) {
+      // Android/iOS: the App plugin reports real foreground/background changes.
+      let remove: (() => void) | undefined;
+      void import("@capacitor/app").then(({ App }) =>
+        App.addListener("appStateChange", ({ isActive }) => onState(isActive)).then((h) => { remove = () => void h.remove(); }),
+      );
+      return () => { remove?.(); };
+    }
+    const onVisibility = () => onState(typeof document === "undefined" ? true : document.visibilityState === "visible");
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => document.removeEventListener("visibilitychange", onVisibility);
+  }, []);
 
   // Route-transition timing for the perf panel (first render only records the
   // start mark, subsequent navigations record the delta).

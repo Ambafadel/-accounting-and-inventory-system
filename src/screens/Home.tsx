@@ -10,6 +10,7 @@ import {
   IconReceipt, IconPackagePlus, IconTruck, IconClipboardList, IconPackageCheck, IconPackageOpen,
   IconInbox, IconSnowflake, IconBell, IconPlus, IconShield, IconSparkles, IconCircleAlert,
   IconMapPin, IconPhone, IconPencil, IconRocket, IconRefresh, IconChevronLeft, IconChevronRight,
+  IconUpload,
 } from "@/components/icons";
 import { useData, refreshHot } from "@/store/data";
 import { usePwa } from "@/lib/pwa";
@@ -218,6 +219,7 @@ export default function Home() {
           <Btn icon={<IconReceipt />} onClick={() => navigate("/entry?type=receipt")}>{t("home_addReceipt")}</Btn>
           <Btn variant="teal" icon={<IconPackagePlus />} onClick={() => navigate("/entry?type=packing")}>{t("home_addPacking")}</Btn>
           <Btn variant="ghost" icon={<IconTruck />} onClick={() => navigate("/entry?type=disbursement")}>{t("home_addDisbursement")}</Btn>
+          <Btn variant="ghost" className="col-span-3" icon={<IconUpload />} onClick={() => navigate("/settings?tab=reference")}>{t("home_importExcel")}</Btn>
         </div>
         <p className="mt-2 flex items-center gap-1 text-[11px] text-slate-500">
           {summary.drafts > 0 && <IconCircleAlert size={13} className="text-amber-500" />}

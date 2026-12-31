@@ -1,7 +1,7 @@
 // Arabic strings (default). Keys mirror en.ts. RTL is driven by <html dir="rtl">.
 export const ar: Record<string, string> = {
   appName: "لؤلؤة المهرة",
-  version: "الإصدار 1.4.0",
+  version: "الإصدار 1.5.0",
   login: "تسجيل الدخول",
   pin: "الرقم السري",
   enterPin: "أدخل الرقم السري",
@@ -54,6 +54,7 @@ export const ar: Record<string, string> = {
   home_addDisbursement: "+ صرف",
   home_recent: "آخر العمليات",
   home_startHint: "ابدأ بالإدخال أو استيراد ملف Excel",
+  home_importExcel: "استيراد Excel",
 
   entry_title: "الإدخال — الدورة المستندية للأسماك",
   entry_receipt: "سند استلام",
@@ -246,11 +247,25 @@ export const ar: Record<string, string> = {
   pin_forUser: "المستخدم",
   pin_adminReset: "إعادة تعيين بواسطة مدير النظام",
   pin_changeOwnOnly: "يمكنك تغيير رقمك السري فقط، أو أن يغيّره مدير النظام.",
-  pin_securityNote: "الدخول إلى التطبيق بالرقم السري فقط — لا يوجد فتح بالبصمة. يمكنك تغيير الرقم السري من المستخدمون ← تغيير الرقم السري.",
+  pin_securityNote: "الرقم السري لا يظهر في أي شاشة من شاشات التطبيق. يمكنك تغييره من هذا الزر أو من المستخدمون ← تغيير الرقم السري، ويُخزَّن مُشفَّراً (SHA-256 مع ملح) ولا يُحفظ الرقم نفسه.",
+
+  // Biometric unlock (fingerprint / face) — Android BiometricPrompt + WebAuthn
+  biometric_setup: "الفتح ببصمة الجهاز",
+  biometric_unlock: "فتح بالبصمة",
+  biometric_usePin: "الدخول بالرقم السري",
+  biometric_enabled: "الفتح بالبصمة مفعّل",
+  biometric_disabled: "تم إيقاف الفتح بالبصمة",
+  biometric_notSupported: "الجهاز لا يدعم الفتح بالبصمة",
+  biometric_needPin: "سجّل الدخول بالرقم السري أولاً",
+  biometric_registerPrompt: "أكّد هويتك لتفعيل الفتح بالبصمة",
+  biometric_verifyPrompt: "أكّد هويتك لفتح التطبيق",
+  biometric_failed: "تعذّر التحقق من البصمة",
+  biometric_afterLogin: "يعمل تلقائياً بعد أول دخول بالرقم السري",
+  biometric_hint: "بعد أول دخول بالرقم السري على هذا الجهاز يفتح التطبيق بالبصمة تلقائياً، ويبقى الرقم السري بديلاً دائماً.",
 
   // Excel import (reference data)
   import_excel: "استيراد Excel",
-  import_hint: "اختر ملف Excel (.xlsx / .xls / .csv) يحتوي ورقة أصناف بأعمدة: الكود، الاسم، الباركود، الحجم، العبوة، الوحدة — أو ورقة موردين/عملاء. الصفوف الموجودة تُحدَّث ولا تتكرر.",
+  import_hint: "اختر ملف Excel (.xlsx / .xls / .csv) فيه أوراق أصناف (الكود، الاسم، الباركود، الحجم، العبوة، الوحدة)، أو موردين/عملاء، أو ورقة كميات/حركة (اسم الصنف + الكمية + التاريخ + الدفعة + التكلفة) لإنشاء سندات وأرصدة مخزون. الصفوف الموجودة تُحدَّث ولا تتكرر.",
   import_done: "تم الاستيراد",
   import_failed: "تعذّر قراءة الملف — تأكد أنه ملف Excel صالح",
   import_empty: "لم يُعثر على صفوف قابلة للاستيراد في الملف",
@@ -260,6 +275,9 @@ export const ar: Record<string, string> = {
   import_sheets: "الأوراق",
   import_skippedSheets: "أوراق بلا بيانات",
   import_visibleHint: "الأصناف الجديدة ظاهرة الآن في شاشة الإدخال والخلاصة والتقارير.",
+  import_vouchers: "سندات أُنشئت",
+  import_qty: "الكمية المستوردة",
+  import_stockHint: "أُنشئت سندات استلام/صرف مرحّلة من أوراق الكميات، والأرصدة محدّثة الآن في المخزون والخلاصة.",
 
   // Barcode scanner
   scan_title: "قراءة الباركود",
@@ -352,6 +370,22 @@ export const ar: Record<string, string> = {
   alert_kind_expiry_near: "قرب انتهاء الصلاحية",
   alert_kind_temperature: "حرارة التجميد",
   alert_kind_unposted: "سند غير مرحّل",
+
+  // Voucher editing (correct a wrong entry)
+  entry_history: "السندات المسجلة",
+  entry_editing: "تعديل السند",
+  entry_editingHint: "أنت تعدّل سنداً محفوظاً — يُعاد احتساب المخزون تلقائياً بعد الحفظ.",
+  entry_cancelEdit: "إلغاء التعديل",
+  entry_cancelVoucher: "إلغاء السند",
+  entry_deleteDraft: "حذف المسودة",
+  entry_typeLocked: "لا يمكن تغيير نوع السند أثناء التعديل",
+  entry_confirmCancel: "إلغاء السند يعكس أثره على المخزون — متابعة؟",
+  entry_confirmDelete: "حذف المسودة نهائياً — متابعة؟",
+  entry_updated: "تم حفظ التعديل وإعادة احتساب المخزون",
+  entry_cancelled: "تم إلغاء السند وعكس أثره على المخزون",
+  entry_deleted: "تم حذف المسودة",
+  entry_editPostedNeedPost: "تعديل سند مرحّل أو إلغاؤه يتطلب صلاحية الترحيل",
+  entry_noHistory: "لا توجد سندات من هذا النوع بعد",
 
   // Packing auto-link of unpacked receipts
   entry_autoLinkUnpacked: "ربط تلقائي بالاستلامات غير المغلّفة",

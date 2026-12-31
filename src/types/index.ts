@@ -117,6 +117,8 @@ export interface Voucher {
   // disbursement-specific
   disbursementType?: DisbursementType;
   unitSalePrice?: number;
+  /** Fingerprint of an Excel import that created this voucher (idempotency). */
+  importKey?: string;
 }
 
 export interface VoucherLine {

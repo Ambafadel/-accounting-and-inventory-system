@@ -1,7 +1,7 @@
 // English strings (LTR). Mirrors ar.ts.
 export const en: Record<string, string> = {
   appName: "Lulua Al-Mahrah",
-  version: "v1.4.0",
+  version: "v1.5.0",
   login: "Login",
   pin: "PIN",
   enterPin: "Enter your PIN",
@@ -54,6 +54,7 @@ export const en: Record<string, string> = {
   home_addDisbursement: "+ Disbursement",
   home_recent: "Recent operations",
   home_startHint: "Start by entering data or importing Excel",
+  home_importExcel: "Import Excel",
 
   entry_title: "Entry — fish document cycle",
   entry_receipt: "Receipt voucher",
@@ -246,11 +247,25 @@ export const en: Record<string, string> = {
   pin_forUser: "User",
   pin_adminReset: "Reset by an administrator",
   pin_changeOwnOnly: "You can only change your own PIN, or an administrator can change it.",
-  pin_securityNote: "Sign-in is PIN-only — there is no biometric unlock. You can change your PIN from Users → Change PIN.",
+  pin_securityNote: "The PIN never appears on any app screen. You can change it from this button or from Users → Change PIN; it is stored hashed (SHA-256 with a salt), the PIN itself is never saved.",
+
+  // Biometric unlock (fingerprint / face) — Android BiometricPrompt + WebAuthn
+  biometric_setup: "Device-biometric unlock",
+  biometric_unlock: "Unlock with biometrics",
+  biometric_usePin: "Use PIN instead",
+  biometric_enabled: "Biometric unlock is on",
+  biometric_disabled: "Biometric unlock turned off",
+  biometric_notSupported: "This device does not support biometric unlock",
+  biometric_needPin: "Sign in with your PIN first",
+  biometric_registerPrompt: "Confirm identity to enable biometric unlock",
+  biometric_verifyPrompt: "Confirm identity to unlock the app",
+  biometric_failed: "Biometric verification failed",
+  biometric_afterLogin: "Works automatically after the first PIN sign-in",
+  biometric_hint: "After the first PIN sign-in on this device the app opens with the fingerprint automatically, and the PIN always stays as the fallback.",
 
   // Excel import (reference data)
   import_excel: "Import Excel",
-  import_hint: "Pick an Excel file (.xlsx / .xls / .csv) with an items sheet (Code, Name, Barcode, Size, Package, Unit) or a suppliers/customers sheet. Existing rows are updated, never duplicated.",
+  import_hint: "Pick an Excel file (.xlsx / .xls / .csv) with item sheets (code, name, barcode, size, package, unit), supplier/customer sheets, or a quantity/movement sheet (item name + qty + date + batch + cost) that creates stock vouchers and balances. Existing rows are updated, never duplicated.",
   import_done: "Imported",
   import_failed: "Could not read the file — make sure it is a valid Excel file",
   import_empty: "No importable rows were found in the file",
@@ -260,6 +275,9 @@ export const en: Record<string, string> = {
   import_sheets: "Sheets",
   import_skippedSheets: "Sheets with no data",
   import_visibleHint: "The new items are now visible in Entry, Summary and Reports.",
+  import_vouchers: "Vouchers created",
+  import_qty: "Imported quantity",
+  import_stockHint: "Posted receipt/disbursement vouchers were created from the quantity sheets — the balances are now in stock and the summary.",
 
   // Barcode scanner
   scan_title: "Scan barcode",
@@ -352,6 +370,22 @@ export const en: Record<string, string> = {
   alert_kind_expiry_near: "Expiry approaching",
   alert_kind_temperature: "Freezer temperature",
   alert_kind_unposted: "Unposted voucher",
+
+  // Voucher editing (correct a wrong entry)
+  entry_history: "Saved vouchers",
+  entry_editing: "Edit voucher",
+  entry_editingHint: "You are editing a saved voucher — stock is recalculated automatically on save.",
+  entry_cancelEdit: "Cancel editing",
+  entry_cancelVoucher: "Cancel voucher",
+  entry_deleteDraft: "Delete draft",
+  entry_typeLocked: "The voucher type cannot be changed while editing",
+  entry_confirmCancel: "Cancelling the voucher reverses its stock effect — continue?",
+  entry_confirmDelete: "Delete this draft permanently — continue?",
+  entry_updated: "Changes saved and stock recalculated",
+  entry_cancelled: "Voucher cancelled and its stock effect reversed",
+  entry_deleted: "Draft deleted",
+  entry_editPostedNeedPost: "Editing or cancelling a posted voucher requires the post permission",
+  entry_noHistory: "No vouchers of this type yet",
 
   // Packing auto-link of unpacked receipts
   entry_autoLinkUnpacked: "Auto-link unpacked receipts",

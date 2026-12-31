@@ -12,7 +12,7 @@ import { rebuildDerived } from "../src/domain/derived";
 import { logoTileText, processLogoFile } from "../src/lib/logo";
 import { canScan, getDetector, isNativeScanAvailable } from "../src/lib/barcode";
 import { perfReport, rateLcp, rateCls, rateInp, initPerf, resetPerf } from "../src/lib/perf";
-import { closePeriod, reopenPeriod, canModifyVoucher } from "../src/domain/closure";
+import { closePeriod, reopenPeriod, canModifyVoucher, periodLabelFromDate } from "../src/domain/closure";
 import { emptyFilter, filterInventory, filterVouchers, rowMatches, distinctValues, toggleValue, filterValueCount, isFilterActive } from "../src/domain/filters";
 import { allocateUnpacked, autoLinkDraws, computeAutoLinks, loadUnpackedReceiptLines, receiptLineKey } from "../src/domain/packingAuto";
 import { parseAlertId, applyAlertFix, loadAlertContext } from "../src/domain/alertActions";
@@ -22,6 +22,8 @@ import { exportExcel, exportPdf, downloadJson, workbookBytes, pdfBytes, currentB
 import * as XLSX from "xlsx";
 import { mapWorkbook, applyImport, importWorkbook, importedTotal } from "../src/lib/importExcel";
 import { refreshReference, useData as useDataRef } from "../src/store/data";
+import * as bio from "../src/lib/biometric";
+import { editVoucher, cancelVoucher, deleteDraftVoucher, reverseVoucherEffect, VoucherEditError } from "../src/domain/vouchers";
 import { shapeArabic, visualArabic, hasArabic } from "../src/lib/arabicText";
 import { buildPdf } from "../src/lib/pdf";
 import { uid, todayISO } from "../src/lib/format";
@@ -311,9 +313,23 @@ async function main() {
   // ---------------------------------------------------------------------
   // Device capability probes degrade safely in Node (no DOM / no WebAuthn)
   // ---------------------------------------------------------------------
-  // Biometric unlock was removed in 1.4 — sign-in is PIN-only. The old
-  // biometric module must not exist any more (no fingerprint prompt paths).
-  check("biometric: module removed (PIN-only sign-in)", !existsSync("src/lib/biometric.ts"), "");
+  // Biometric unlock (fingerprint / face) is back in 1.5: the native plugin
+  // raises the real Android BiometricPrompt; the PIN stays the fallback.
+  check("biometric: module present again", existsSync("src/lib/biometric.ts"), "");
+  check("biometric: not native in Node", bio.isNative() === false, "");
+  check("biometric: available() is false without a device", (await bio.available()) === false, "");
+  // The on/off switch is localStorage-backed and has no storage in Node, so
+  // the default is "on" (never throws).
+  check("biometric: switch defaults to on without storage", bio.enabled() === true, "enabled");
+  check("biometric: no binding initially", bio.loadBinding() === null, "");
+  bio.setEnabled(false); // no storage → tolerated, no throw
+  check("biometric: setEnabled tolerates missing storage", true, "");
+  // Remembering a user only happens on native; verify() with no binding and no
+  // native shell reports "none" instead of throwing.
+  const noBind = await bio.verify();
+  check("biometric: verify without binding degrades to none", noBind.ok === false && noBind.error === "none", JSON.stringify(noBind));
+  const reg = await bio.register({ id: "u-admin", username: "admin", displayName: "مدير النظام" });
+  check("biometric: register unsupported without WebAuthn", reg.ok === false && reg.error === "unsupported", JSON.stringify(reg));
   check("barcode: no scanner available in Node", canScan() === false && getDetector() === null && isNativeScanAvailable() === false, "");
   check("perf: init is a no-op without window", (initPerf(), resetPerf(), true));
   const rep = JSON.parse(perfReport({ rows: 1 }));
@@ -717,6 +733,150 @@ async function main() {
     const autoItems = (await db.items.toArray()).filter((i) => i.code.startsWith("AUTO-"));
     check("import: items without code get AUTO- codes", noCodeRes.itemsAdded === 2 && autoItems.length === 2 && new Set(autoItems.map((i) => i.code)).size === 2, JSON.stringify(autoItems.map((i) => i.code)));
     check("import: importedTotal counts every write", importedTotal(refRes) === 5 && importedTotal(editRes) === 1 && importedTotal({ ...refRes, itemsAdded: 0, itemsUpdated: 0, suppliersAdded: 0, suppliersUpdated: 0, customersAdded: 0, customersUpdated: 0 }) === 0);
+  }
+
+  // ---------------------------------------------------------------------
+  // Editing / cancelling posted vouchers (correcting a wrong entry)
+  // ---------------------------------------------------------------------
+  {
+    const invQty = async (itemId: string, batchNo: string, stage: "raw" | "packed" = "raw") => {
+      const row = (await db.inventory.toArray()).find(
+        (r) => r.itemId === itemId && r.batchNo === batchNo && r.packageType === "صندوق" && r.stage === stage && r.size === "كبير",
+      );
+      return row?.qty ?? 0;
+    };
+    // Baseline: seeded receipt RCV-0001 (it-1 / LOT-100, 500 kg) was partly
+    // packed (300 → OUT-200) and 120 disbursed.
+    const rawBefore = await invQty("it-1", "LOT-100");
+    const packedBefore = await invQty("it-1", "OUT-200", "packed");
+    const movBefore = await db.movements.count();
+
+    // 1) Edit the posted receipt: change qty 500 → 600 (keep the same id/number).
+    const rcvV = (await db.vouchers.get("v-r1"))!;
+    const rcvLines = await db.voucherLines.where("voucherId").equals("v-r1").toArray();
+    const editedLines = rcvLines.map((l) => (l.id === "vl-r1" ? { ...l, qty: 600 } : l));
+    await editVoucher({ voucher: { ...rcvV, date: todayISO(), updatedAt: Date.now() }, lines: editedLines }, "u-admin");
+    const rawAfterEdit = await invQty("it-1", "LOT-100");
+    check("voucher edit: receipt qty 500→600 recalculates raw stock (+100)", Math.abs(rawAfterEdit - (rawBefore + 100)) < 1e-6, `${rawBefore} → ${rawAfterEdit}`);
+    check("voucher edit: same voucher id + number + updatedAt", (await db.vouchers.get("v-r1"))?.number === "RCV-0001" && ((await db.vouchers.get("v-r1"))?.updatedAt ?? 0) > 0, "");
+    check("voucher edit: compensating movements were written", (await db.movements.count()) > movBefore, `${movBefore} → ${await db.movements.count()}`);
+    check("voucher edit: packed stock untouched by a receipt edit", (await invQty("it-1", "OUT-200", "packed")) === packedBefore, `${packedBefore}`);
+
+    // restore 500
+    await editVoucher({ voucher: { ...rcvV, updatedAt: Date.now() }, lines: rcvLines }, "u-admin");
+    check("voucher edit: reverting restores the original balance", Math.abs((await invQty("it-1", "LOT-100")) - rawBefore) < 1e-6, `${await invQty("it-1", "LOT-100")}`);
+
+    // 2) A saved DRAFT (no stock effect yet) is corrected and posted via
+    //    editVoucher, then cancelled → stock returns to before.
+    const draftV: Voucher = {
+      id: uid("v-"), number: "RCV-DRAFT", type: "receipt", status: "draft", date: todayISO(),
+      warehouseId: "wh-1", location: "قاعة أ", batchNo: "LOT-EDIT", createdBy: "u-admin",
+      createdAt: Date.now(), updatedAt: Date.now(),
+    };
+    const dLine: VoucherLine = { id: uid("vl-"), voucherId: draftV.id, itemId: "it-2", size: "كبير", packageType: "صندوق", qty: 40, unitCost: 100, batchNo: "LOT-EDIT" };
+    await db.vouchers.put(draftV);
+    await db.voucherLines.put(dLine);
+    check("voucher draft: saving a draft does not touch stock", ((await db.inventory.toArray()).find((r) => r.batchNo === "LOT-EDIT")?.qty ?? 0) === 0, "");
+    // correct the quantity to 50 and post it in one edit
+    await editVoucher({
+      voucher: { ...draftV, status: "posted", updatedAt: Date.now() },
+      lines: [{ ...dLine, qty: 50 }],
+    }, "u-admin");
+    const hq = (await db.inventory.toArray()).find((r) => r.itemId === "it-2" && r.batchNo === "LOT-EDIT")?.qty ?? 0;
+    check("voucher edit: draft corrected + posted books the corrected qty (50)", Math.abs(hq - 50) < 1e-6, String(hq));
+
+    await cancelVoucher(draftV.id, "u-admin");
+    const cancelled = await db.vouchers.get(draftV.id);
+    const hqAfterCancel = (await db.inventory.toArray()).find((r) => r.itemId === "it-2" && r.batchNo === "LOT-EDIT")?.qty ?? 0;
+    check("voucher cancel: status becomes cancelled", cancelled?.status === "cancelled", cancelled?.status);
+    check("voucher cancel: stock effect is reversed", Math.abs(hqAfterCancel) < 1e-6, String(hqAfterCancel));
+
+    // 3) Cancelling a disbursement gives the goods back.
+    const disbV = (await db.vouchers.get("v-d1"))!;
+    const disbPackedBefore = await invQty("it-1", "OUT-200", "packed");
+    await cancelVoucher("v-d1", "u-admin");
+    const disbPackedAfter = await invQty("it-1", "OUT-200", "packed");
+    check("voucher cancel: a cancelled disbursement restores packed stock (+120)", Math.abs((disbPackedAfter - disbPackedBefore) - 120) < 1e-6, `${disbPackedBefore} → ${disbPackedAfter}`);
+    // re-post it so the rest of the suite sees the seeded state (editVoucher on the cancelled doc)
+    await editVoucher({
+      voucher: { ...disbV, status: "posted", updatedAt: Date.now() },
+      lines: await db.voucherLines.where("voucherId").equals("v-d1").toArray(),
+    }, "u-admin");
+    check("voucher edit: re-posting a cancelled voucher re-applies it", Math.abs((await invQty("it-1", "OUT-200", "packed")) - disbPackedBefore) < 1e-6, `${await invQty("it-1", "OUT-200", "packed")}`);
+
+    // 4) Deleting a draft never touches stock; posted vouchers cannot be deleted.
+    const draft2: Voucher = { ...draftV, id: uid("v-"), number: "RCV-DRAFT-2", status: "draft" };
+    await db.vouchers.put(draft2);
+    await db.voucherLines.put({ ...dLine, id: uid("vl-"), voucherId: draft2.id });
+    await deleteDraftVoucher(draft2.id, "u-admin");
+    check("voucher draft: deleted with its lines", (await db.vouchers.get(draft2.id)) === undefined && (await db.voucherLines.where("voucherId").equals(draft2.id).count()) === 0, "");
+    let postedDeleteErr: unknown = null;
+    try { await deleteDraftVoucher("v-r1", "u-admin"); } catch (e) { postedDeleteErr = e; }
+    check("voucher draft: posted vouchers are cancelled not deleted", postedDeleteErr instanceof VoucherEditError, String(postedDeleteErr));
+
+    // 5) Editing a voucher in a closed period is refused.
+    await closePeriod(periodLabelFromDate(todayISO()), "u-admin");
+    let closedErr: unknown = null;
+    try {
+      await editVoucher({ voucher: { ...rcvV, updatedAt: Date.now() }, lines: rcvLines }, "u-admin");
+    } catch (e) { closedErr = e; }
+    await reopenPeriod(periodLabelFromDate(todayISO()), "اختبار", "u-admin");
+    check("voucher edit: closed period blocks editing", closedErr instanceof VoucherEditError && (closedErr as VoucherEditError).code === "closed", String(closedErr));
+
+    // 6) Audit trail records edit + cancel.
+    const audits = await db.audit.toArray();
+    check("voucher edit: audit trail has edit + cancel + delete_draft rows",
+      audits.some((a) => a.action === "edit") && audits.some((a) => a.action === "cancel") && audits.some((a) => a.action === "delete_draft"), "");
+  }
+
+  // ---------------------------------------------------------------------
+  // Excel import: a stock/movement sheet with quantities creates posted
+  // receipts (or disbursements) so the numbers appear in the stock ledger.
+  // ---------------------------------------------------------------------
+  {
+    const mk = (sheets: { name: string; aoa: unknown[][] }[]) => {
+      const wb = XLSX.utils.book_new();
+      for (const sh of sheets) XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(sh.aoa), sh.name);
+      return wb;
+    };
+    // Morning stock sheet: opening quantities per item.
+    const stockWb = mk([{ name: "الكميات", aoa: [
+      ["اسم الصنف", "الكمية", "الحجم", "العبوة", "الدفعة", "تكلفة", "التاريخ"],
+      ["صنف كميات أول", 100, "كبير", "صندوق", "LOT-STK-1", 500, "2026-12-30"],
+      ["صنف كميات ثاني", 40, "متوسط", "كارتون", "LOT-STK-2", 600, "2026-12-30"],
+    ] }]);
+    const stockMap = mapWorkbook(stockWb);
+    check("import stock: quantities rows mapped as vouchers", stockMap.rows.length === 2 && stockMap.rows.every((r) => r.entity === "vouchers" && r.voucherType === "receipt"), JSON.stringify(stockMap.rows.map((r) => [r.entity, r.voucherType, r.qty])));
+    const stockRes = await applyImport(stockMap);
+    check("import stock: vouchers created", stockRes.vouchersAdded >= 1, JSON.stringify(stockRes));
+    check("import stock: qty imported", Math.abs(stockRes.qtyImported - 140) < 1e-6, String(stockRes.qtyImported));
+    const stkItems = (await db.items.toArray()).filter((i) => i.name === "صنف كميات أول" || i.name === "صنف كميات ثاني");
+    check("import stock: unknown items created on the fly", stkItems.length === 2, JSON.stringify(stkItems.map((i) => i.name)));
+    const stkInv = (await db.inventory.toArray()).filter((r) => r.batchNo === "LOT-STK-1" || r.batchNo === "LOT-STK-2");
+    check("import stock: inventory rows created with the quantities", stkInv.length === 2 && stkInv.reduce((s, r) => s + r.qty, 0) === 140, JSON.stringify(stkInv.map((r) => [r.batchNo, r.qty])));
+    const stkV = (await db.vouchers.toArray()).filter((v) => v.source === "import");
+    check("import stock: posted receipt voucher exists", stkV.some((v) => v.type === "receipt" && v.status === "posted" && !!v.importKey), JSON.stringify(stkV.map((v) => [v.number, v.status, v.importKey])));
+
+    // Re-importing the same sheet must not double the stock (fingerprint).
+    const again = await applyImport(mapWorkbook(stockWb));
+    const stkInv2 = (await db.inventory.toArray()).filter((r) => r.batchNo === "LOT-STK-1" || r.batchNo === "LOT-STK-2");
+    check("import stock: re-import does not double stock", again.vouchersAdded === 0 && stkInv2.reduce((s, r) => s + r.qty, 0) === 140, JSON.stringify(again));
+
+    // A movement sheet with «صرف» creates a disbursement, not a receipt.
+    const outWb = mk([{ name: "حركة الصرف", aoa: [
+      ["اسم الصنف", "الكمية", "نوع الحركة", "الحجم", "العبوة", "الدفعة"],
+      ["صنف كميات أول", 10, "صرف", "كبير", "صندوق", "LOT-STK-1"],
+    ] }]);
+    const outMap = mapWorkbook(outWb);
+    check("import stock: a «صرف» sheet routes to disbursement", outMap.rows[0]?.voucherType === "disbursement", JSON.stringify(outMap.rows[0]));
+    const outRes = await applyImport(outMap);
+    const outInv = (await db.inventory.toArray()).find((r) => r.batchNo === "LOT-STK-1");
+    check("import stock: disbursement reduces stock", outRes.vouchersAdded === 1 && Math.abs((outInv?.qty ?? 0) - 90) < 1e-6, `${outInv?.qty}`);
+
+    // A pure items sheet must NOT be treated as a movement sheet.
+    const itemsOnly = mk([{ name: "الأصناف", aoa: [["الكود", "الاسم", "الباركود"], ["IMP-X1", "صنف بلا كمية", "6221000001111"]] }]);
+    const itemsMap = mapWorkbook(itemsOnly);
+    check("import stock: items sheet without qty stays items-only", itemsMap.rows.length === 1 && itemsMap.rows[0].entity === "items" && itemsMap.rows[0].qty === undefined, JSON.stringify(itemsMap.rows[0]));
   }
 
   // ---------------------------------------------------------------------

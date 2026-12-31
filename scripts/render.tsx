@@ -54,7 +54,7 @@ const errors: string[] = [];
 const origError = console.error;
 console.error = (...args: any[]) => {
   const msg = args.map((a) => (a instanceof Error ? a.message : String(a))).join(" ");
-  if (/not wrapped in act|Warning: An update|not implemented|getContext/.test(msg)) return;
+  if (/not wrapped in act|Warning: An update|not implemented|getContext|Window's scrollTo/.test(msg)) return;
   errors.push(msg);
   origError(...args);
 };
@@ -107,7 +107,9 @@ for (const [name, load, expectedTextAny] of screens) {
     }
     if (name === "Auth") {
       check("Auth: no demo PIN hint on the login card", !/1234/.test(text) && !text.includes("تجريبي"), text.slice(0, 300));
-      check("Auth: no biometric unlock button", !text.includes("فتح بالبصمة") && !text.includes("تفعيل الفتح ببصمة الجهاز"), text.slice(0, 300));
+      // Biometric unlock is available again (Android BiometricPrompt), but in
+      // jsdom there is no device biometry → no button and no auto prompt.
+      check("Auth: no fingerprint button without device biometry", !text.includes("فتح بالبصمة"), text.slice(0, 300));
       check("Auth: PIN field + unlock button", container.querySelector('input[type="password"]') !== null && text.includes("فتح"), text.slice(0, 200));
     }
     if (name === "Settings") {
@@ -179,8 +181,9 @@ try {
     }
     if (wants === "التطبيق والأمان") {
       check("Settings/app: install panel still renders", tabText.includes("تثبيت التطبيق"), tabText.slice(0, 300));
-      check("Settings/app: no biometric unlock button + no PIN hint", !tabText.includes("تفعيل الفتح ببصمة الجهاز") && !tabText.includes("الفتح بالبصمة مفعّل") && !/1234/.test(tabText), tabText.slice(0, 400));
-      check("Settings/app: explains PIN-only sign-in", tabText.includes("الدخول إلى التطبيق بالرقم السري فقط"), tabText.slice(0, 400));
+      check("Settings/app: no PIN hint", !/1234/.test(tabText), tabText.slice(0, 400));
+      check("Settings/app: biometric security card present", tabText.includes("الأمان والصلاحيات") && (tabText.includes("الفتح ببصمة الجهاز") || tabText.includes("الجهاز لا يدعم الفتح بالبصمة")), tabText.slice(0, 400));
+      check("Settings/app: explains biometric + PIN fallback", tabText.includes("يبقى الرقم السري بديلاً دائماً"), tabText.slice(0, 400));
       check("Settings/app: offers «تغيير الرقم السري»", tabText.includes("تغيير الرقم السري"), tabText.slice(0, 400));
     }
     if (wants === "لوحة الأداء") {
@@ -359,6 +362,95 @@ try {
   }
   check("Home/share: summary share button rendered", Array.from(container.querySelectorAll("button")).some((b) => (b.textContent ?? "").includes("مشاركة الملخص")), "");
   await act(async () => { root2.unmount(); });
+
+  // ---- Entry: saved vouchers list with edit / cancel / delete-draft ----
+  {
+    const EntryComp = (await import("../src/screens/Entry")).default;
+    const r3 = await renderScreen(EntryComp);
+    await act(async () => { await new Promise((r) => setTimeout(r, 120)); });
+    const entryText = container.textContent ?? "";
+    check("Entry/history: saved vouchers card is shown", entryText.includes("السندات المسجلة") && entryText.includes("RCV-0001"), entryText.slice(0, 500));
+    const editBtn = Array.from(container.querySelectorAll("button")).find((b) => (b.textContent ?? "").trim() === "تعديل") as HTMLElement | undefined;
+    check("Entry/history: posted voucher has an «تعديل» button", !!editBtn, String(container.querySelectorAll("button").length));
+    if (editBtn) {
+      await act(async () => { editBtn.click(); });
+      await act(async () => { await new Promise((r) => setTimeout(r, 120)); });
+      const editingText = container.textContent ?? "";
+      check("Entry/edit: banner shows «تعديل السند» with the voucher number", editingText.includes("تعديل السند") && editingText.includes("RCV-0001") && editingText.includes("أنت تعدّل سنداً محفوظاً"), editingText.slice(0, 600));
+      const saveBtn = Array.from(container.querySelectorAll("button")).find((b) => (b.textContent ?? "").includes("حفظ · تعديل السند")) as HTMLElement | undefined;
+      check("Entry/edit: save button switches to «حفظ · تعديل السند»", !!saveBtn, editingText.slice(-400));
+      // change the qty of the first line and save → stock recalculates
+      const qtyInput = Array.from(container.querySelectorAll('input[type="number"]')).find((i) => (i as HTMLInputElement).value === "500") as HTMLInputElement | undefined;
+      check("Entry/edit: existing receipt line qty loaded into the form", !!qtyInput, String(Array.from(container.querySelectorAll('input[type="number"]')).map((i) => (i as HTMLInputElement).value).join(",")));
+      if (qtyInput && saveBtn) {
+        const setVal = Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, "value")!.set!;
+        await act(async () => { setVal.call(qtyInput, "450"); qtyInput.dispatchEvent(new dom.window.Event("input", { bubbles: true })); });
+        const { db: db2 } = await import("../src/db/schema");
+        await act(async () => { saveBtn.click(); });
+        await act(async () => { await new Promise((r) => setTimeout(r, 400)); });
+        const afterText = container.textContent ?? "";
+        const rcvLine = (await db2.voucherLines.where("voucherId").equals("v-r1").toArray()).find((l) => l.id === "vl-r1");
+        check("Entry/edit: saved edit updates the line qty (500 → 450)", rcvLine?.qty === 450, String(rcvLine?.qty));
+        const inv = (await db2.inventory.toArray()).find((r) => r.itemId === "it-1" && r.batchNo === "LOT-100" && r.stage === "raw");
+        check("Entry/edit: stock recalculated after the edit", Math.abs((inv?.qty ?? 0) - 150) < 1e-6, String(inv?.qty));
+        check("Entry/edit: success message shown", afterText.includes("تم حفظ التعديل"), afterText.slice(-300));
+      }
+    }
+    await act(async () => { r3.unmount(); });
+  }
+  {
+    // cancel the seeded disbursement DSB-0001 from the receipt-list of its tab
+    const { db: dbDbg } = await import("../src/db/schema");
+    const seededDisb = await dbDbg.vouchers.get("v-d1");
+    const EntryComp2 = (await import("../src/screens/Entry")).default;
+    const r3b = await renderScreen(EntryComp2);
+    const disbTab = (Array.from(container.querySelectorAll('[role="tab"]')) as HTMLElement[]).find((t) => (t.textContent ?? "").includes("سند صرف"));
+    check("Entry/history: disbursement tab exists", !!disbTab);
+    if (disbTab) {
+      await act(async () => { disbTab.click(); });
+      await act(async () => { await new Promise((r) => setTimeout(r, 200)); });
+      const histText = container.textContent ?? "";
+      check("Entry/history: posted disbursement listed with «إلغاء السند»", histText.includes("DSB-0001") && histText.includes("إلغاء السند"), histText.slice(0, 600));
+      const cancelBtn = Array.from(container.querySelectorAll("button")).find((b) => (b.textContent ?? "").trim() === "إلغاء السند") as HTMLElement | undefined;
+      check("Entry/history: «إلغاء السند» button found", !!cancelBtn);
+      if (cancelBtn) {
+        dom.window.confirm = () => true;
+        await act(async () => { cancelBtn.click(); });
+        await act(async () => { await new Promise((r) => setTimeout(r, 400)); });
+        const v = await dbDbg.vouchers.get("v-d1");
+        check("Entry/history: voucher cancelled (status = cancelled)", v?.status === "cancelled" && seededDisb?.status === "posted", v?.status);
+        const afterCancelText = container.textContent ?? "";
+        check("Entry/history: cancelled badge + message shown", afterCancelText.includes("ملغى") && afterCancelText.includes("تم إلغاء السند"), afterCancelText.slice(-400));
+      }
+    }
+    await act(async () => { r3b.unmount(); });
+  }
+
+  // ---- Biometric binding: a remembered profile persists + can be cleared ----
+  {
+    const bioMod = await import("../src/lib/biometric");
+    bioMod.saveBinding({ userId: "u-admin", username: "admin", displayName: "مدير النظام", kind: "native", createdAt: Date.now() });
+    check("biometric: binding persisted in localStorage", bioMod.loadBinding()?.userId === "u-admin" && bioMod.loadBinding()?.kind === "native", JSON.stringify(bioMod.loadBinding()));
+    bioMod.clearBinding();
+    check("biometric: binding cleared", bioMod.loadBinding() === null, "");
+    bioMod.setEnabled(false);
+    check("biometric: switch off persists", bioMod.enabled() === false, "");
+    bioMod.setEnabled(true);
+    check("biometric: switch on persists", bioMod.enabled() === true, "");
+    // Auth screen degrades cleanly when no device biometry exists (jsdom).
+    const AuthComp = (await import("../src/screens/Auth")).default;
+    useSession.setState({ currentUser: null, locked: true });
+    const r4 = createRoot(container);
+    await act(async () => {
+      r4.render(React.createElement(I18nProvider, { initial: "ar" }, React.createElement(MemoryRouter, null, React.createElement(AuthComp as any))));
+    });
+    await act(async () => { await new Promise((r) => setTimeout(r, 120)); });
+    const authText = container.textContent ?? "";
+    check("Auth/biometric: no fingerprint button without device support", !authText.includes("فتح بالبصمة") && !/1234/.test(authText), authText.slice(0, 300));
+    check("Auth/biometric: PIN form stays as the fallback", container.querySelector('input[type="password"]') !== null && authText.includes("فتح"), authText.slice(0, 200));
+    useSession.setState({ currentUser: admin, locked: false });
+    await act(async () => { r4.unmount(); });
+  }
 
   // ---- Entry: packing auto-link checkbox ----
   const EntryComp = (await import("../src/screens/Entry")).default;

@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import type { Locale, Role, ThemeMode, User } from "@/types";
+import { clearBinding as clearBiometricBinding } from "@/lib/biometric";
 
 function safeGet(key: string): string | null {
   try { return localStorage.getItem(key); } catch { return null; }
@@ -47,6 +48,9 @@ export const useSession = create<SessionState>((set) => ({
   logout: () => {
     set({ currentUser: null, locked: true });
     safeSet("lulua_last_user", "");
+    // A deliberate sign-out also drops the fingerprint binding: the next user
+    // signs in with their own PIN and becomes the profile biometrics unlocks.
+    try { clearBiometricBinding(); } catch { /* storage unavailable */ }
   },
   lock: () => set({ locked: true }),
   unlock: () => set({ locked: false }),

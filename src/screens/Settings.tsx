@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { useSearchParams } from "react-router-dom";
 import { useI18n } from "@/i18n";
 import { useSession, can } from "@/store/session";
 import { db } from "@/db/schema";
-import { uid, num, money, date, datetime } from "@/lib/format";
+import { uid, num, money, date, datetime, kg } from "@/lib/format";
 import { hashPin, randomSalt, maskToken, verifyPin } from "@/domain/security";
 import { enqueue, pendingCount, syncCycle, syncConfig, outboxSummary, pullRemote, retryErrors } from "@/domain/sync";
 import { closePeriod, reopenPeriod } from "@/domain/closure";
@@ -18,6 +19,7 @@ import {
   IconTimer, IconZap, IconActivity, IconCpu, IconX,
 } from "@/components/icons";
 import { refreshHot, refreshReference, setFacility, refreshFacility, useData } from "@/store/data";
+import * as bio from "@/lib/biometric";
 import { processLogoFile } from "@/lib/logo";
 import BrandMark from "@/components/BrandMark";
 import { usePwa } from "@/lib/pwa";
@@ -27,7 +29,11 @@ import type { AccountingPeriod, AppSettings, Facility, JournalEntry, Party, User
 export default function Settings() {
   const { t, locale } = useI18n();
   const { currentUser } = useSession();
-  const [tab, setTab] = useState("facility");
+  const [params] = useSearchParams();
+  const [tab, setTab] = useState(() => {
+    const wanted = params.get("tab") ?? "";
+    return ["facility", "users", "accounting", "reference", "sync", "app", "perf"].includes(wanted) ? wanted : "facility";
+  });
   const [facility, setFacility] = useState<Facility | null>(null);
   const [users, setUsers] = useState<User[]>([]);
   const [parties, setParties] = useState<Party[]>([]);
@@ -55,6 +61,13 @@ export default function Settings() {
   const [importReport, setImportReport] = useState<{ mapping: ImportMapping; result: ImportApplyResult } | null>(null);
   const [importError, setImportError] = useState("");
   const [syncLast, setSyncLast] = useState<{ at: number; pushed: number; pulled: number; conflicts: number; mode: string } | null>(null);
+  // Biometric unlock (Settings → التطبيق والأمان): availability, binding and
+  // the user switch. The PIN is never stored or shown; biometrics only unlock
+  // the profile that last signed in with the PIN on this device.
+  const [bioSupported, setBioSupported] = useState(false);
+  const [bioBinding, setBioBinding] = useState(() => bio.loadBinding());
+  const [bioEnabled, setBioEnabled] = useState(() => bio.enabled());
+  const [bioBusy, setBioBusy] = useState(false);
   const pwaCanInstall = usePwa((s) => s.canInstall);
   const pwaInstalled = usePwa((s) => s.installed);
   const pwaInstall = usePwa((s) => s.promptInstall);
@@ -79,6 +92,38 @@ export default function Settings() {
     outboxSummary().then(setOutbox);
   };
   useEffect(load, []);
+  useEffect(() => { bio.available().then(setBioSupported); }, []);
+
+  const toggleBiometric = async (on: boolean) => {
+    if (bioBusy) return;
+    if (on && !currentUser) { flash("warn", t("biometric_needPin")); return; }
+    setBioBusy(true);
+    try {
+      if (on) {
+        const r = await bio.register(
+          { id: currentUser!.id, username: currentUser!.username, displayName: currentUser!.displayName },
+          { reason: t("biometric_registerPrompt"), cancel: t("cancel") },
+        );
+        if (!r.ok) {
+          if (r.error === "cancelled") return;
+          flash(r.error === "unsupported" ? "warn" : "err", t(r.error === "unsupported" ? "biometric_notSupported" : "biometric_failed"));
+          return;
+        }
+        bio.setEnabled(true);
+        setBioEnabled(true);
+        setBioBinding(r.value);
+        flash("ok", t("biometric_enabled"));
+      } else {
+        bio.clearBinding();
+        bio.setEnabled(false);
+        setBioEnabled(false);
+        setBioBinding(null);
+        flash("ok", t("biometric_disabled"));
+      }
+    } finally {
+      setBioBusy(false);
+    }
+  };
 
   const saveSettings = async (patch: Partial<AppSettings>) => {
     const cur = settings ?? { id: "singleton" as const, locale: "ar" as const, theme: "dark" as const, facilityId: facility?.id ?? "", deviceId: "dev", autoBackup: true };
@@ -292,6 +337,9 @@ export default function Settings() {
       }
       const result = await applyImport(mapping);
       await refreshReference();
+      // Stock-sheet imports also write vouchers + inventory: refresh those too
+      // so the dashboard/report numbers are current without a reload.
+      if (result.vouchersAdded > 0) await refreshHot();
       setImportReport({ mapping, result });
       const total = importedTotal(result);
       flash(result.skipped > 0 && total === 0 ? "warn" : "ok", `${t("import_done")} · ${num(total, locale)}`);
@@ -640,6 +688,12 @@ export default function Settings() {
                 <Kpi tone="sky" label={t("ref_suppliers")} value={num(importReport.result.suppliersAdded, locale)} sub={`+ ${num(importReport.result.suppliersUpdated, locale)} ${t("import_updated")}`} />
                 <Kpi tone="violet" label={t("ref_customers")} value={num(importReport.result.customersAdded, locale)} sub={`+ ${num(importReport.result.customersUpdated, locale)} ${t("import_updated")}`} />
                 <Kpi tone={importReport.result.skipped > 0 ? "amber" : "teal"} label={t("import_skipped")} value={num(importReport.result.skipped, locale)} />
+                {importReport.result.vouchersAdded > 0 && (
+                  <>
+                    <Kpi tone="teal" label={t("import_vouchers")} value={num(importReport.result.vouchersAdded, locale)} sub={importReport.result.voucherNumbers.slice(0, 3).join(" · ")} />
+                    <Kpi tone="amber" label={t("import_qty")} value={kg(importReport.result.qtyImported, locale)} />
+                  </>
+                )}
               </div>
               <p className="mt-3 text-[11px] text-slate-500">
                 {t("import_sheets")}: {importReport.mapping.sheets.join(" · ") || "—"}
@@ -651,6 +705,9 @@ export default function Settings() {
               )}
               {importReport.result.itemsAdded + importReport.result.itemsUpdated > 0 && (
                 <p className="mt-2 text-[11px] text-teal-600 dark:text-teal-400">{t("import_visibleHint")}</p>
+              )}
+              {importReport.result.vouchersAdded > 0 && (
+                <p className="mt-2 text-[11px] text-teal-600 dark:text-teal-400">{t("import_stockHint")}</p>
               )}
             </Card>
           )}
@@ -729,13 +786,46 @@ export default function Settings() {
             <p className="mt-2 text-[11px] text-slate-500">{t("install_iosHint")}</p>
           </Card>
 
-          {/* Security: PIN-only sign-in (no biometric unlock in this build) */}
+          {/* Security: fingerprint unlock (on/off) + PIN change */}
           <Card>
             <h2 className="mb-2 flex items-center gap-1.5 text-sm font-bold text-slate-800 dark:text-slate-100">
               <IconFingerprint size={15} className="text-teal-500" />{t("settings_security")}
             </h2>
-            <p className="text-xs leading-relaxed text-slate-600 dark:text-slate-300">{t("pin_securityNote")}</p>
-            <div className="mt-2">
+            <div className="flex flex-wrap items-center gap-2">
+              {bioSupported ? (
+                <>
+                  <label
+                    className={`flex cursor-pointer items-center gap-2 rounded-xl border px-2.5 py-1.5 text-xs transition-colors ${
+                      bioEnabled
+                        ? "border-teal-500/50 bg-teal-500/10 text-teal-700 dark:text-teal-300"
+                        : "border-slate-200 bg-slate-50 text-slate-600 dark:border-slate-700/60 dark:bg-slate-800/40 dark:text-slate-300"
+                    }`}
+                  >
+                    <input
+                      type="checkbox"
+                      className="h-4 w-4 accent-teal-600"
+                      checked={bioEnabled}
+                      disabled={bioBusy}
+                      onChange={(e) => { void toggleBiometric(e.target.checked); }}
+                    />
+                    <span className="font-semibold">{t("biometric_setup")}</span>
+                  </label>
+                  {bioEnabled && bioBinding && (
+                    <Badge tone="ok" icon={<IconCircleCheck size={12} />}>
+                      {t("biometric_enabled")} · {bioBinding.displayName || bioBinding.username}
+                    </Badge>
+                  )}
+                  {bioEnabled && !bioBinding && (
+                    <Badge tone="info">{t("biometric_afterLogin")}</Badge>
+                  )}
+                </>
+              ) : (
+                <Badge tone="muted" icon={<IconAlert size={12} />}>{t("biometric_notSupported")}</Badge>
+              )}
+            </div>
+            <p className="mt-2 text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">{t("biometric_hint")}</p>
+            <div className="mt-3 border-t border-slate-200/70 pt-3 dark:border-slate-700/50">
+              <p className="mb-2 text-xs leading-relaxed text-slate-600 dark:text-slate-300">{t("pin_securityNote")}</p>
               <Btn variant="ghost" icon={<IconKey />} onClick={() => { setTab("users"); setPinForm({ userId: currentUser?.id ?? "", current: "", next: "", confirm: "" }); }}>
                 {t("pin_change")}
               </Btn>

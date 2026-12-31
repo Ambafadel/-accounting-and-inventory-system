@@ -21,11 +21,14 @@
 // `applyImport` touches the database.
 
 import * as XLSX from "xlsx";
-import type { Item, Party } from "@/types";
-import { randomId } from "@/lib/format";
+import type { Item, Party, Voucher, VoucherLine, VoucherType } from "@/types";
+import { randomId, uid } from "@/lib/format";
 import { db } from "@/db/schema";
+import { applyReceipt, applyDisbursement } from "@/domain/balances";
+import { enqueue } from "@/domain/sync";
+import { rebuildDerived } from "@/domain/derived";
 
-export type ImportEntity = "items" | "suppliers" | "customers";
+export type ImportEntity = "items" | "suppliers" | "customers" | "vouchers";
 
 export interface ImportRow {
   entity: ImportEntity;
@@ -41,6 +44,20 @@ export interface ImportRow {
   size?: string;
   packageType?: string;
   unit?: string;
+  // ---- stock / movement rows (one Excel row = one voucher line) ----
+  /** Which voucher the row books into (default: receipt = opening/stock-in). */
+  voucherType?: VoucherType;
+  /** ISO date of the movement (defaults to today). */
+  date?: string;
+  qty?: number;
+  unitCost?: number;
+  unitSalePrice?: number;
+  batchNo?: string;
+  notes?: string;
+  /** Supplier/customer name as typed in the file (matched to the parties table). */
+  partyName?: string;
+  /** Warehouse name as typed in the file (matched to the warehouses table). */
+  warehouseName?: string;
 }
 
 export interface ImportMapping {
@@ -64,6 +81,13 @@ export interface ImportApplyResult {
   partiesSkipped: number;
   /** Rows that could not be mapped at all (no name / no code). */
   skipped: number;
+  /** Stock movements imported as vouchers (receipts / disbursements). */
+  vouchersAdded: number;
+  vouchersPosted: number;
+  /** Total quantity (kg) booked by the imported vouchers. */
+  qtyImported: number;
+  /** Voucher numbers created by the import (for the report card). */
+  voucherNumbers: string[];
   byEntity: Record<ImportEntity, { added: number; updated: number; skipped: number }>;
 }
 
@@ -98,6 +122,15 @@ const ALIASES: Record<string, string[]> = {
   packageType: ["package", "packagetype", "pack", "packing", "carton", "العبوه", "عبوه", "التغليف", "نوعالعبوه", "نوعالتغليف"],
   unit: ["unit", "uom", "الوحده", "وحده", "وحدهالقياس", "الكيلو", "كيلو"],
   kind: ["kind", "type", "النوع", "نوع", "التصنيف", "تصنيف"],
+  qty: ["qty", "quantity", "weight", "netweight", "kg", "الكمية", "الكميه", "كمية", "الوزن", "وزن", "الكيلو", "كغ"],
+  date: ["date", "movementdate", "voucherdate", "day", "التاريخ", "تاريخ", "تاريخالحركة", "تاريخالحركه", "تاريخالسند"],
+  voucherType: ["vouchertype", "movementtype", "operation", "operationtype", "حركة", "الحركة", "الحركه", "نوعالحركة", "نوعالحركه", "نوعالسند", "نوعالعملية", "نوعالعمليه", "عملية", "العملية"],
+  unitCost: ["unitcost", "unitprice", "cost", "price", "تكلفة", "التكلفة", "تكلفه", "التكلفه", "سعرالوحدة", "سعرالوحده", "السعر", "سعر", "تكلفةالوحدة", "تكلفةالكيلو"],
+  unitSalePrice: ["saleprice", "sellingprice", "unitsaleprice", "سعرالبيع", "سعرالبيع للوحدة", "سعرالبيع للوحده"],
+  batchNo: ["batch", "batchno", "lot", "lotno", "الدفعة", "الدفعه", "رقمالدفعة", "رقمالدفعه", "اللوت", "لوت"],
+  notes: ["notes", "note", "remark", "remarks", "comment", "ملاحظات", "الملاحظات", "ملاحظه", "ملاحظة"],
+  warehouseName: ["warehouse", "store", "warehousename", "المستودع", "مستودع", "المخزن", "مخزن", "اسمالمستودع"],
+  partyName: ["party", "partyname", "partyname", "الجهه", "الجهة", "الطرف", "الطرفالثاني"],
   customerName: ["customername", "customer", "العميل", "اسمالعميل", "اسمالزبون", "زبون", "الزبون", "المشتري"],
   customerCode: ["customercode", "كودالعميل", "رمزالعميل", "رقمالعميل"],
   supplierName: ["suppliername", "supplier", "vendor", "المورد", "اسمال مورد", "الموردون", "البائع"],
@@ -174,6 +207,10 @@ const cell = (row: unknown[], idx: number | undefined): string => {
 
 const digits = (s: string): string => norm(s).replace(/[^\d]/g, "");
 
+/** The raw (untrimmed) cell value — needed for Excel serial dates. */
+const rawCell = (row: unknown[], idx: number | undefined): unknown =>
+  idx === undefined || idx < 0 ? undefined : row[idx];
+
 /** Arabic-Indic / Persian digits → ASCII, everything else untouched. */
 const asciiDigits = (s: string): string =>
   s
@@ -198,6 +235,48 @@ function unitOf(raw: string): string {
 const ITEM_SHEET_RE = /items|اصناف|صنف|products|منتجات|lista/;
 const SUPPLIER_SHEET_RE = /suppliers|مورد/;
 const CUSTOMER_SHEET_RE = /customers|عملاء|عميل|زبون/;
+// Sheets that carry a *quantity* per row are stock movements (opening stock,
+// receipts, deliveries …), not the item master.
+const MOVEMENT_SHEET_RE = /حرك|حركه|حركات|رصيد|ارصده|ارصد|مخزون|opening|stock|balance|movement|movements|inventory|quantities|quantity/;
+
+/** Does this header carry a quantity column? */
+const hasQty = (h: Record<string, number>): boolean => h.qty !== undefined;
+
+/** Route a movement sheet's text to a voucher type. */
+function voucherTypeOf(raw: string, sheetName: string): VoucherType | null {
+  const t = compact(raw);
+  const sheet = compact(sheetName);
+  const hay = `${t} ${sheet}`;
+  if (/تغليف|packing|pack/.test(hay)) return "packing";
+  if (/صرف|disburse|sale|sold|deliver|dispatch|تسليم|بيع|مبيعات/.test(hay)) return "disbursement";
+  if (/افتتاح|opening|رصيد|أول|اول|مخزون|stock|inventory/.test(hay) && !/استلام|receipt|وارد/.test(hay)) return "receipt";
+  if (/استلام|وارد|receipt|received|in|purchase/.test(hay)) return "receipt";
+  // A sheet called «حركة» / «الكميات» is day-to-day stock in → receipt.
+  return "receipt";
+}
+
+/** Parse a movement date cell (Excel serial, ISO, or dd/mm/yyyy) to ISO. */
+function isoDateOf(raw: unknown): string | undefined {
+  if (raw === null || raw === undefined || raw === "") return undefined;
+  if (typeof raw === "number" && Number.isFinite(raw)) {
+    // Excel serial date (days since 1899-12-30).
+    const ms = Math.round((raw - 25569) * 86400000);
+    const d = new Date(ms);
+    if (!isNaN(d.getTime())) return d.toISOString().slice(0, 10);
+  }
+  const s = asciiDigits(String(raw)).trim();
+  if (!s) return undefined;
+  let m = /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})/.exec(s);
+  if (m) return `${m[1]}-${m[2].padStart(2, "0")}-${m[3].padStart(2, "0")}`;
+  m = /^(\d{1,2})[-/](\d{1,2})[-/](\d{2,4})/.exec(s);
+  if (m) {
+    const y = m[3].length === 2 ? `20${m[3]}` : m[3];
+    return `${y}-${m[2].padStart(2, "0")}-${m[1].padStart(2, "0")}`;
+  }
+  const d = new Date(s);
+  if (!isNaN(d.getTime())) return d.toISOString().slice(0, 10);
+  return undefined;
+}
 
 /** Is this sheet a supplier/customer list rather than an item list? */
 function partyKindOf(matrix: Matrix, header: HeaderGuess, sheetName: string): "supplier" | "customer" | null {
@@ -234,7 +313,8 @@ export function mapWorkbook(wb: XLSX.WorkBook): ImportMapping {
     if (ITEM_SHEET_RE.test(n)) return 0;
     if (SUPPLIER_SHEET_RE.test(n)) return 1;
     if (CUSTOMER_SHEET_RE.test(n)) return 2;
-    return 3;
+    if (MOVEMENT_SHEET_RE.test(n)) return 3;
+    return 4;
   };
   const ordered = sheets
     .map((name, i) => ({ name, i, p: priority(name) }))
@@ -249,8 +329,45 @@ export function mapWorkbook(wb: XLSX.WorkBook): ImportMapping {
     if (!header) continue;
 
     const h = header.columns;
-    const partyKind = partyKindOf(matrix, header, name);
+    const isMovement = hasQty(h) && (h.itemName !== undefined || h.name !== undefined || h.code !== undefined || h.itemCode !== undefined);
+    const partyKind = isMovement ? null : partyKindOf(matrix, header, name);
     let produced = 0;
+
+    if (isMovement) {
+      // Stock movement sheet: each row is one quantity of one item (optionally
+      // with size/package/batch/cost/date/warehouse). The importer creates a
+      // posted receipt (stock in) or disbursement (stock out) per row-group so
+      // the quantities show up in the stock ledger, not just as item names.
+      for (let r = header.headerRow + 1; r < matrix.length; r++) {
+        const row = matrix[r] ?? [];
+        if (!row.some(has)) continue;
+        const itemName = cell(row, h.itemName ?? h.name);
+        const itemCode = asciiDigits(cell(row, h.itemCode ?? h.code));
+        const qty = Number(asciiDigits(cell(row, h.qty)).replace(/,/g, ""));
+        if ((!itemName && !itemCode) || !Number.isFinite(qty) || qty === 0) { unmappedRows++; continue; }
+        const type = voucherTypeOf(cell(row, h.voucherType), name) ?? "receipt";
+        rows.push({
+          entity: "vouchers",
+          source: `${name}#${r + 1}`,
+          voucherType: type,
+          code: itemCode || undefined,
+          name: itemName || undefined,
+          qty: Math.abs(qty),
+          unitCost: Number(asciiDigits(cell(row, h.unitCost)).replace(/,/g, "")) || undefined,
+          unitSalePrice: Number(asciiDigits(cell(row, h.unitSalePrice)).replace(/,/g, "")) || undefined,
+          date: isoDateOf(rawCell(row, h.date)),
+          batchNo: cell(row, h.batchNo) || undefined,
+          size: cell(row, h.size) || undefined,
+          packageType: cell(row, h.packageType) || undefined,
+          warehouseName: cell(row, h.warehouseName) || undefined,
+          partyName: cell(row, h.customerName) || cell(row, h.supplierName) || cell(row, h.partyName) || undefined,
+          notes: cell(row, h.notes) || undefined,
+        });
+        produced++;
+      }
+      if (produced === 0) skippedSheets.push(name);
+      continue;
+    }
 
     for (let r = header.headerRow + 1; r < matrix.length; r++) {
       const row = matrix[r] ?? [];
@@ -261,7 +378,7 @@ export function mapWorkbook(wb: XLSX.WorkBook): ImportMapping {
         // a single-sheet list → the generic name column filtered by «النوع».
         const directName = partyKind === "customer" ? h.customerName : h.supplierName;
         const directCode = partyKind === "customer" ? h.customerCode : h.supplierCode;
-        const nm = cell(row, directName ?? h.name ?? h.itemName);
+        const nm = cell(row, directName ?? h.partyName ?? h.name ?? h.itemName);
         if (!nm) { unmappedRows++; continue; }
         if (directName === undefined && h.kind !== undefined) {
           const k = compact(row[h.kind]);
@@ -320,12 +437,29 @@ export function mapWorkbook(wb: XLSX.WorkBook): ImportMapping {
 // Apply to IndexedDB (idempotent upsert).
 // ---------------------------------------------------------------------------
 
+/** Read a Blob/File to an ArrayBuffer — with a FileReader fallback for older
+ *  Android WebViews where `Blob.arrayBuffer()` is missing. */
+async function readBytes(file: Blob): Promise<ArrayBuffer> {
+  if (typeof (file as Blob).arrayBuffer === "function") {
+    try { return await file.arrayBuffer(); } catch { /* fall through to FileReader */ }
+  }
+  if (typeof FileReader !== "undefined") {
+    return await new Promise<ArrayBuffer>((resolve, reject) => {
+      const fr = new FileReader();
+      fr.onload = () => resolve(fr.result as ArrayBuffer);
+      fr.onerror = () => reject(fr.error ?? new Error("read failed"));
+      fr.readAsArrayBuffer(file);
+    });
+  }
+  throw new Error("cannot read file");
+}
+
 /** Read a file (xlsx / xls / csv) into a workbook. */
 export async function readWorkbook(file: File | ArrayBuffer | Uint8Array): Promise<XLSX.WorkBook> {
   let buf: ArrayBuffer;
   if (file instanceof ArrayBuffer) buf = file;
   else if (file instanceof Uint8Array) buf = file.buffer.slice(file.byteOffset, file.byteOffset + file.byteLength) as ArrayBuffer;
-  else buf = await file.arrayBuffer();
+  else buf = await readBytes(file);
 
   const head = new Uint8Array(buf.slice(0, 4));
   const isZip = head[0] === 0x50 && head[1] === 0x4b; // xlsx (and xlsb/ods) = ZIP
@@ -365,10 +499,12 @@ export async function applyImport(mapping: ImportMapping): Promise<ImportApplyRe
     suppliersAdded: 0, suppliersUpdated: 0,
     customersAdded: 0, customersUpdated: 0,
     partiesSkipped: 0, skipped: 0,
+    vouchersAdded: 0, vouchersPosted: 0, qtyImported: 0, voucherNumbers: [],
     byEntity: {
       items: { added: 0, updated: 0, skipped: 0 },
       suppliers: { added: 0, updated: 0, skipped: 0 },
       customers: { added: 0, updated: 0, skipped: 0 },
+      vouchers: { added: 0, updated: 0, skipped: 0 },
     },
   };
 
@@ -386,7 +522,9 @@ export async function applyImport(mapping: ImportMapping): Promise<ImportApplyRe
   const now = Date.now();
 
   const partyRows: ImportRow[] = [];
+  const voucherRows: ImportRow[] = [];
   for (const r of mapping.rows) {
+    if (r.entity === "vouchers") { voucherRows.push(r); continue; }
     if (r.entity !== "items") { partyRows.push(r); continue; }
     const code = (r.code ?? "").trim();
     const name = (r.name ?? "").trim();
@@ -493,10 +631,159 @@ export async function applyImport(mapping: ImportMapping): Promise<ImportApplyRe
     }
   }
 
+  if (voucherRows.length > 0) await applyVoucherRows(voucherRows, report);
+
   return report;
+}
+
+// ---------------------------------------------------------------------------
+// Stock movement rows → posted vouchers.
+//
+// Each Excel row with a quantity becomes a voucher line, grouped per
+// (type, date, warehouse, party) so a day's sheet produces one clean receipt
+// (or disbursement) instead of hundreds of one-line documents. Imported items
+// and parties are matched by code / name first; anything unknown is created on
+// the fly so the quantity is never dropped. A row-group is fingerprinted
+// (`importKey`) so re-importing the same file does not book the stock twice.
+// ---------------------------------------------------------------------------
+
+async function applyVoucherRows(rows: ImportRow[], report: ImportApplyResult): Promise<void> {
+  const [items, parties, warehouses, settings] = await Promise.all([
+    db.items.toArray(), db.parties.toArray(), db.warehouses.toArray(), db.settings.get("singleton"),
+  ]);
+  const itemByCode = new Map<string, Item>();
+  const itemByName = new Map<string, Item>();
+  for (const it of items) {
+    if (it.code) itemByCode.set(itemKey(it.code), it);
+    if (it.name) itemByName.set(norm(it.name), it);
+  }
+  const partyByKey = new Map<string, Party>();
+  for (const p of parties) partyByKey.set(partyKey(p.kind, p.name), p);
+  const whByName = new Map<string, { id: string; location: string }>();
+  for (const w of warehouses) whByName.set(norm(w.name), { id: w.id, location: w.location });
+
+  const today = new Date().toISOString().slice(0, 10);
+  const defaultWh = warehouses[0];
+  const existingKeys = new Set(
+    (await db.vouchers.toArray()).map((v) => v.importKey).filter((k): k is string => !!k),
+  );
+
+  interface Group {
+    key: string;
+    type: VoucherType;
+    date: string;
+    warehouseId: string;
+    location: string;
+    partyId?: string;
+    lines: Omit<VoucherLine, "id" | "voucherId">[];
+  }
+  const groups = new Map<string, Group>();
+
+  for (const r of rows) {
+    const type: VoucherType = r.voucherType ?? "receipt";
+    const qty = Number(r.qty) || 0;
+    if (!(qty > 0)) { report.byEntity.vouchers.skipped++; report.skipped++; continue; }
+
+    // Resolve (or create) the item.
+    let item: Item | undefined;
+    if (r.code) item = itemByCode.get(itemKey(r.code));
+    if (!item && r.name) item = itemByName.get(norm(r.name));
+    if (!item && r.name) {
+      const created: Item = {
+        id: "it-" + randomId(),
+        code: r.code || `AUTO-${String(Date.now()).slice(-6)}${Math.floor(Math.random() * 90 + 10)}`,
+        name: r.name, barcode: r.barcode || undefined,
+        defaultSize: r.size || undefined, defaultPackage: r.packageType || undefined,
+        unit: r.unit || "kg", createdAt: Date.now(),
+      };
+      await db.items.put(created);
+      itemByCode.set(itemKey(created.code), created);
+      itemByName.set(norm(created.name), created);
+      item = created;
+      report.itemsAdded++;
+      report.byEntity.items.added++;
+    }
+    if (!item) { report.byEntity.vouchers.skipped++; report.skipped++; continue; }
+
+    // Resolve (or create) the party for receipts (supplier) / disbursements.
+    const kind: Party["kind"] = type === "disbursement" ? "customer" : "supplier";
+    let party: Party | undefined;
+    if (r.partyName) {
+      party = partyByKey.get(partyKey(kind, r.partyName));
+      if (!party) {
+        party = { id: "pt-" + randomId(), kind, name: r.partyName.trim(), phone: r.phone || undefined, balance: 0, createdAt: Date.now() };
+        await db.parties.put(party);
+        partyByKey.set(partyKey(kind, party.name), party);
+        if (kind === "supplier") { report.suppliersAdded++; report.byEntity.suppliers.added++; }
+        else { report.customersAdded++; report.byEntity.customers.added++; }
+      }
+    }
+
+    const wh = (r.warehouseName && whByName.get(norm(r.warehouseName))) || undefined;
+    const warehouseId = wh?.id ?? defaultWh?.id ?? "main";
+    const location = wh?.location ?? defaultWh?.location ?? "default";
+    const date = r.date ?? today;
+    const gk = [type, date, warehouseId, r.partyName ?? ""].join("|");
+    let g = groups.get(gk);
+    if (!g) {
+      g = { key: gk, type, date, warehouseId, location, partyId: party?.id, lines: [] };
+      groups.set(gk, g);
+    }
+    g.lines.push({
+      itemId: item.id,
+      size: r.size || item.defaultSize || "",
+      packageType: r.packageType || item.defaultPackage || "",
+      qty,
+      unitCost: r.unitCost,
+      unitSalePrice: r.unitSalePrice,
+      batchNo: r.batchNo || undefined,
+      notes: r.notes,
+    });
+    report.byEntity.vouchers.added++;
+  }
+
+  // Persist each group as one posted voucher and apply it to stock.
+  for (const g of groups.values()) {
+    if (g.lines.length === 0) continue;
+    // Fingerprint: type + date + sorted line tuples → stable across re-imports.
+    const fingerprint = [g.type, g.date, g.warehouseId, g.partyId ?? "",
+      ...g.lines.map((l) => `${l.itemId}:${l.size}:${l.packageType}:${l.qty}:${l.batchNo ?? ""}`).sort()]
+      .join(";");
+    let h = 0;
+    for (let i = 0; i < fingerprint.length; i++) h = (h * 31 + fingerprint.charCodeAt(i)) | 0;
+    const importKey = `imp-${g.type}-${g.date}-${Math.abs(h).toString(36)}`;
+    if (existingKeys.has(importKey)) {
+      report.byEntity.vouchers.skipped += g.lines.length;
+      report.skipped += g.lines.length;
+      continue;
+    }
+    existingKeys.add(importKey);
+
+    const prefix = g.type === "receipt" ? "RCV" : g.type === "packing" ? "PCK" : "DSB";
+    const count = await db.vouchers.where("type").equals(g.type).count();
+    const number = `${prefix}-${String(count + 1).padStart(4, "0")}`;
+    const voucher: Voucher = {
+      id: uid("v-"), type: g.type, number, date: g.date, status: "posted",
+      partyId: g.partyId, warehouseId: g.warehouseId, location: g.location,
+      source: "import", notes: "استيراد Excel", importKey,
+      createdBy: settings?.deviceId ?? "import", createdAt: Date.now(), updatedAt: Date.now(),
+    };
+    const vLines: VoucherLine[] = g.lines.map((l) => ({ ...l, id: uid("vl-"), voucherId: voucher.id }));
+    await db.vouchers.put(voucher);
+    await db.voucherLines.bulkPut(vLines);
+    if (g.type === "receipt") await applyReceipt(voucher, vLines);
+    else if (g.type === "disbursement") await applyDisbursement(voucher, vLines);
+    else await rebuildDerived(); // packing needs explicit links → kept as stock-neutral
+    await enqueue("vouchers", voucher.id, "upsert", voucher);
+    report.vouchersAdded++;
+    report.vouchersPosted++;
+    report.qtyImported += vLines.reduce((sum, l) => sum + l.qty, 0);
+    report.voucherNumbers.push(`${voucher.number} (${g.lines.length})`);
+  }
 }
 
 /** Total rows that will be written (added + updated), used for the UI report. */
 export function importedTotal(r: ImportApplyResult): number {
-  return r.itemsAdded + r.itemsUpdated + r.suppliersAdded + r.suppliersUpdated + r.customersAdded + r.customersUpdated;
+  return r.itemsAdded + r.itemsUpdated + r.suppliersAdded + r.suppliersUpdated + r.customersAdded + r.customersUpdated
+    + r.vouchersAdded;
 }
