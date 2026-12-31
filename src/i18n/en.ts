@@ -386,6 +386,8 @@ export const en: Record<string, string> = {
   entry_deleted: "Draft deleted",
   entry_editPostedNeedPost: "Editing or cancelling a posted voucher requires the post permission",
   entry_noHistory: "No vouchers of this type yet",
+  entry_historyAll: "Show all vouchers",
+  entry_historyLatest: "Show latest 30 only",
 
   // Packing auto-link of unpacked receipts
   entry_autoLinkUnpacked: "Auto-link unpacked receipts",

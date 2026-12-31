@@ -370,6 +370,7 @@ try {
     await act(async () => { await new Promise((r) => setTimeout(r, 120)); });
     const entryText = container.textContent ?? "";
     check("Entry/history: saved vouchers card is shown", entryText.includes("السندات المسجلة") && entryText.includes("RCV-0001"), entryText.slice(0, 500));
+    check("Entry/history: «عرض كل السندات» toggle present", entryText.includes("عرض كل السندات"), entryText.slice(0, 500));
     const editBtn = Array.from(container.querySelectorAll("button")).find((b) => (b.textContent ?? "").trim() === "تعديل") as HTMLElement | undefined;
     check("Entry/history: posted voucher has an «تعديل» button", !!editBtn, String(container.querySelectorAll("button").length));
     if (editBtn) {

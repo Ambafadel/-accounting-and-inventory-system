@@ -65,6 +65,7 @@ export default function Entry() {
   // Saved vouchers of the current type (posted / draft / cancelled) with
   // «تعديل» / «إلغاء» / «حذف مسودة» — corrections of wrong entries.
   const [history, setHistory] = useState<Voucher[]>([]);
+  const [historyAll, setHistoryAll] = useState(false);
   // The voucher currently open for editing (null = new voucher form).
   const [editing, setEditing] = useState<Voucher | null>(null);
   // Lines loaded with `editing` (index-aligned with the form lines) so an
@@ -92,11 +93,12 @@ export default function Entry() {
     const all = await db.vouchers.where("type").equals(type).toArray();
     const sorted = all.sort((a, b) => b.createdAt - a.createdAt);
     setDrafts(sorted.filter((v) => v.status === "draft").slice(0, 10));
-    // The «السندات المسجلة» list: newest first, newest 30 per type.
-    setHistory(sorted.slice(0, 30));
+    // The «السندات المسجلة» list: newest first, newest 30 per type unless the
+    // user asked for the full history (older vouchers stay reachable for edits).
+    setHistory(historyAll ? sorted : sorted.slice(0, 30));
   };
 
-  useEffect(() => { loadDrafts(); }, [type]);
+  useEffect(() => { loadDrafts(); }, [type, historyAll]);
 
   useEffect(() => {
     if (type !== "packing") return;
@@ -745,6 +747,13 @@ export default function Entry() {
           <h2 className="mb-2 flex items-center gap-1.5 text-sm font-bold text-slate-800 dark:text-slate-100">
             <IconHistory size={15} className="text-teal-500" />{t("entry_history")}
             <span className="text-[11px] font-normal text-slate-400">({num(history.length, locale)})</span>
+            <button
+              type="button"
+              onClick={() => setHistoryAll((x) => !x)}
+              className="ms-auto text-[11px] font-semibold text-teal-600 hover:underline dark:text-teal-400"
+            >
+              {historyAll ? t("entry_historyLatest") : t("entry_historyAll")}
+            </button>
           </h2>
           <div className="scrollbar-thin max-h-96 space-y-1 overflow-y-auto">
             {history.map((v) => {

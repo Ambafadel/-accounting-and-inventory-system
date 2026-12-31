@@ -386,6 +386,8 @@ export const ar: Record<string, string> = {
   entry_deleted: "تم حذف المسودة",
   entry_editPostedNeedPost: "تعديل سند مرحّل أو إلغاؤه يتطلب صلاحية الترحيل",
   entry_noHistory: "لا توجد سندات من هذا النوع بعد",
+  entry_historyAll: "عرض كل السندات",
+  entry_historyLatest: "عرض أحدث 30 فقط",
 
   // Packing auto-link of unpacked receipts
   entry_autoLinkUnpacked: "ربط تلقائي بالاستلامات غير المغلّفة",
